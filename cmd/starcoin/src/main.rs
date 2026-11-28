@@ -13,6 +13,13 @@ use starcoin_rpc_client::RpcClient;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// glibc malloc keeps freed memory in per-thread arenas. Under RPC load a Main seed held about
+/// 3 GB of freed memory against 0.9 GB live and hit its 4 GiB limit (2026-11-28). jemalloc
+/// returns freed pages from background threads, and the unprefixed build also serves RocksDB.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// This exit code means is that the node failed to start and required human intervention.
 /// Node start script can do auto task when meet this exist code.
 static G_EXIT_CODE_NEED_HELP: i32 = 120;

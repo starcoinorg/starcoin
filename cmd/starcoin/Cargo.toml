@@ -54,6 +54,9 @@ tokio = { features = ["full"], workspace = true }
 vm-status-translator = { workspace = true }
 num_cpus = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 [dev-dependencies]
 stest = { workspace = true }
 test-helper = { workspace = true }

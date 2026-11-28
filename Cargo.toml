@@ -529,6 +529,7 @@ syn = { version = "1.0.107", features = [
 ] }
 sysinfo = "0.29.0"
 tempfile = "3.2.0"
+tikv-jemallocator = { version = "0.5", features = ["unprefixed_malloc_on_supported_platforms", "background_threads"] }
 test-helper = { path = "test-helper" }
 textwrap = "0.14.0"
 thiserror = "1.0"

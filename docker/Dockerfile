@@ -6,6 +6,7 @@ RUN set -eux; \
         ca-certificates \
         gcc \
         libc6-dev \
+        make \
         git \
         libssl-dev \
         wget \
