@@ -39,7 +39,7 @@ spec:
             topologyKey: kubernetes.io/hostname
       containers:
       - name: starcoin
-        image: ghcr.io/starcoinorg/starcoin@sha256:ee867dc1bb717746628c996b4cc293a6cf0cf98f0732bec47e425a438cd6053e
+        image: ghcr.io/starcoinorg/starcoin@sha256:3f87f517efbf6cfd9d7a6df03de99044fdbe25e8ad9fd535f285d90a1413241d
         imagePullPolicy: Always
         # With --rocksdb-max-open-files 2048 a warm seed stays under ~3 GiB
         # (SST index ~0.7 GiB, 18 memtables bounded by the 1 GiB WAL cap,
