@@ -56,14 +56,8 @@ spec:
       priorityClassName: starcoin-core-critical
       terminationGracePeriodSeconds: 60
       # Block production (this signer and the mining pool, which follows it by
-      # podAffinity) runs on one seed-pool node since 2026-11-29; the dedicated
-      # block-production pool is retired. The toleration stays until that pool is
-      # deleted. Prefer a node without a public seed, but allow one if needed.
-      tolerations:
-        - key: starcoin.org/dedicated
-          operator: Equal
-          value: block-production
-          effect: NoSchedule
+      # podAffinity) runs on one seed-pool node. Prefer a node without a public
+      # seed, but allow one if needed.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
