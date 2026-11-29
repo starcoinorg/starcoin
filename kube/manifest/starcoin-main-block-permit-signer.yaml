@@ -89,7 +89,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
         - name: starcoin
-          image: ghcr.io/starcoinorg/starcoin@sha256:0d4638b3fdc5ee6f8c2d8db78b5d625de6757609acbe9d259c7431834c2d3470
+          image: ghcr.io/starcoinorg/starcoin@sha256:3f87f517efbf6cfd9d7a6df03de99044fdbe25e8ad9fd535f285d90a1413241d
           imagePullPolicy: IfNotPresent
           command:
             - bash
