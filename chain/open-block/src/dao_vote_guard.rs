@@ -12,9 +12,12 @@ use anyhow::{format_err, Result};
 use starcoin_state_api::ChainStateReader;
 use starcoin_vm_types::access_path::{AccessPath, DataPath};
 use starcoin_vm_types::account_address::AccountAddress;
-use starcoin_vm_types::account_config::genesis_address;
+use starcoin_vm_types::account_config::{genesis_address, stc_type_tag};
+use starcoin_vm_types::identifier::Identifier;
 use starcoin_vm_types::language_storage::{StructTag, TypeTag};
 use starcoin_vm_types::state_store::state_key::StateKey;
+use starcoin_vm_types::state_view::StateReaderExt;
+use starcoin_vm_types::transaction::{SignedUserTransaction, TransactionPayload};
 use starcoin_vm_types::write_set::{WriteOp, WriteSet};
 use std::collections::BTreeMap;
 
@@ -40,6 +43,7 @@ struct ProposalHead {
     id: u64,
     end_time_ms: u64,
     votes: u128,
+    eta_ms: u64,
 }
 
 fn dao_struct<'a>(key: &'a StateKey, name: &str) -> Option<(AccountAddress, &'a StructTag)> {
@@ -74,16 +78,18 @@ fn parse_vote(bytes: &[u8]) -> Result<VoteHead> {
 }
 
 /// id: u64, proposer: address, start_time: u64, end_time: u64, for_votes: u128,
-/// against_votes: u128, ...
+/// against_votes: u128, eta: u64, ...
 fn parse_proposal(bytes: &[u8]) -> Result<ProposalHead> {
     let end_at = 8 + AccountAddress::LENGTH + 8;
     let for_at = end_at + 8;
     let for_votes = u128::from_le_bytes(take::<16>(bytes, for_at)?);
     let against_votes = u128::from_le_bytes(take::<16>(bytes, for_at + 16)?);
+    let eta_ms = u64::from_le_bytes(take::<8>(bytes, for_at + 32)?);
     Ok(ProposalHead {
         id: u64::from_le_bytes(take::<8>(bytes, 0)?),
         end_time_ms: u64::from_le_bytes(take::<8>(bytes, end_at)?),
         votes: for_votes.saturating_add(against_votes),
+        eta_ms,
     })
 }
 
@@ -107,7 +113,10 @@ fn unbacked(ledger: &Ledger, now_ms: u64) -> bool {
     open && votes(ledger.after) - votes(ledger.before) != ledger.stake_delta
 }
 
-fn find_proposal(state: &dyn ChainStateReader, key: &ProposalKey) -> Result<Option<ProposalHead>> {
+fn find_proposal_with_action(
+    state: &dyn ChainStateReader,
+    key: &ProposalKey,
+) -> Result<Option<(ProposalHead, TypeTag)>> {
     let account = match state.get_account_state_set(&key.proposer)? {
         Some(account) => account,
         None => return Ok(None),
@@ -121,11 +130,110 @@ fn find_proposal(state: &dyn ChainStateReader, key: &ProposalKey) -> Result<Opti
         {
             let head = parse_proposal(value)?;
             if head.id == key.id {
-                return Ok(Some(head));
+                let action_ty = tag
+                    .type_params
+                    .get(1)
+                    .cloned()
+                    .ok_or_else(|| format_err!("Dao::Proposal missing action type param"))?;
+                return Ok(Some((head, action_ty)));
             }
         }
     }
     Ok(None)
+}
+
+fn find_proposal(state: &dyn ChainStateReader, key: &ProposalKey) -> Result<Option<ProposalHead>> {
+    Ok(find_proposal_with_action(state, key)?.map(|(head, _)| head))
+}
+
+/// Whether `txn` is a `0x1::DaoVoteScripts::unstake_vote` call that unstakes from a still-open
+/// DAO proposal or names an action type different from the proposal on chain.
+pub fn rejects_unstake_call(
+    state: &dyn ChainStateReader,
+    txn: &SignedUserTransaction,
+) -> Result<bool> {
+    let sf = match txn.payload() {
+        TransactionPayload::ScriptFunction(sf)
+            if *sf.module().address() == genesis_address()
+                && sf.module().name().as_str() == "DaoVoteScripts"
+                && sf.function().as_str() == "unstake_vote" =>
+        {
+            sf
+        }
+        _ => return Ok(false),
+    };
+    let token = match sf.ty_args().first() {
+        Some(token) => token.clone(),
+        None => return Ok(true),
+    };
+    let vote_tag = StructTag {
+        address: genesis_address(),
+        module: Identifier::new("Dao")?,
+        name: Identifier::new("Vote")?,
+        type_params: vec![token.clone()],
+    };
+    let vote_key = StateKey::AccessPath(AccessPath::resource_access_path(txn.sender(), vote_tag));
+    let vote_bytes = match state.get_state_value(&vote_key)? {
+        Some(bytes) => bytes,
+        None => return Ok(false),
+    };
+    let vote = parse_vote(&vote_bytes)?;
+    let key = ProposalKey {
+        token,
+        proposer: vote.proposer,
+        id: vote.id,
+    };
+    let (proposal, real_action) = match find_proposal_with_action(state, &key)? {
+        Some(found) => found,
+        None => return Ok(false),
+    };
+    let now_ms = state.get_timestamp()?.milliseconds;
+    Ok(now_ms <= proposal.end_time_ms || sf.ty_args().get(1) != Some(&real_action))
+}
+
+/// Whether a user txn's write set queues or extracts a `0x1::STC::STC` DAO proposal, or mutates
+/// `0x1` on-chain config / two-phase upgrade plan resources on Main.
+pub(crate) fn touches_main_governance(
+    state: &dyn ChainStateReader,
+    write_set: &WriteSet,
+) -> Result<bool> {
+    let stc = stc_type_tag();
+    for (key, op) in write_set.iter() {
+        if let Some((_, tag)) = dao_struct(key, "Proposal") {
+            if tag.type_params.first() == Some(&stc) {
+                match op {
+                    WriteOp::Value(bytes) => {
+                        if parse_proposal(bytes)?.eta_ms > 0 {
+                            return Ok(true);
+                        }
+                    }
+                    WriteOp::Deletion => {
+                        if let Some(bytes) = state.get_state_value(key)? {
+                            if parse_proposal(&bytes)?.eta_ms > 0 {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let StateKey::AccessPath(AccessPath {
+            address,
+            path: DataPath::Resource(tag),
+        }) = key
+        {
+            if *address == genesis_address()
+                && tag.address == genesis_address()
+                && matches!(
+                    (tag.module.as_str(), tag.name.as_str()),
+                    ("Config", "Config") | ("PackageTxnManager", "TwoPhaseUpgradeV2")
+                )
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The proposals whose tally the txn changes without the matching stake, given `state` before
@@ -210,6 +318,7 @@ mod tests {
             id: 7,
             end_time_ms: 1_000,
             votes,
+            eta_ms: 0,
         })
     }
 
@@ -276,6 +385,62 @@ mod tests {
         p.extend([0u8; 40]);
         assert_eq!(parse_proposal(&p).unwrap(), proposal(100).unwrap());
         assert!(parse_proposal(&p[..20]).is_err());
+
+        // Non-zero eta triggers touches_main_governance for STC proposals.
+        let mut queued = 7u64.to_le_bytes().to_vec();
+        queued.extend(AccountAddress::ONE.to_vec());
+        queued.extend(10u64.to_le_bytes());
+        queued.extend(1_000u64.to_le_bytes());
+        queued.extend(60u128.to_le_bytes());
+        queued.extend(40u128.to_le_bytes());
+        queued.extend(2_000u64.to_le_bytes());
+        queued.extend([0u8; 32]);
+        assert_eq!(parse_proposal(&queued).unwrap().eta_ms, 2_000);
+
+        let stc_prop_tag = StructTag {
+            address: genesis_address(),
+            module: Identifier::new("Dao").unwrap(),
+            name: Identifier::new("Proposal").unwrap(),
+            type_params: vec![stc_type_tag(), TypeTag::U64],
+        };
+        let prop_key = StateKey::AccessPath(AccessPath::resource_access_path(
+            AccountAddress::ONE,
+            stc_prop_tag,
+        ));
+        let empty_state = starcoin_statedb::ChainStateDB::mock();
+        let ws_open = starcoin_vm_types::write_set::WriteSetMut::new(vec![(
+            prop_key.clone(),
+            WriteOp::Value(p.clone()),
+        )])
+        .freeze()
+        .unwrap();
+        assert!(!touches_main_governance(&empty_state, &ws_open).unwrap());
+
+        let ws_queued = starcoin_vm_types::write_set::WriteSetMut::new(vec![(
+            prop_key.clone(),
+            WriteOp::Value(queued.clone()),
+        )])
+        .freeze()
+        .unwrap();
+        assert!(touches_main_governance(&empty_state, &ws_queued).unwrap());
+
+        // Same-txn execute + destroy_terminated_proposal collapses Proposal to Deletion.
+        use starcoin_state_api::ChainStateWriter;
+        let queued_state = starcoin_statedb::ChainStateDB::mock();
+        queued_state.apply_write_set(ws_queued).unwrap();
+        let ws_delete = starcoin_vm_types::write_set::WriteSetMut::new(vec![(
+            prop_key.clone(),
+            WriteOp::Deletion,
+        )])
+        .freeze()
+        .unwrap();
+        assert!(touches_main_governance(&queued_state, &ws_delete).unwrap());
+
+        // Destroying a defeated (eta == 0) proposal is allowed.
+        let defeated_state = starcoin_statedb::ChainStateDB::mock();
+        defeated_state.apply_write_set(ws_open).unwrap();
+        assert!(!touches_main_governance(&defeated_state, &ws_delete).unwrap());
+        let _ = (p, queued, prop_key);
     }
 }
 

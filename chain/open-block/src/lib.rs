@@ -38,7 +38,7 @@ use starcoin_vm_types::state_store::state_key::StateKey;
 use starcoin_vm_types::state_view::{StateReaderExt, StateView};
 use std::{convert::TryInto, sync::Arc};
 
-mod dao_vote_guard;
+pub mod dao_vote_guard;
 use starcoin_vm_types::write_set::WriteSet;
 
 pub struct OpenedBlock {
@@ -159,14 +159,18 @@ impl OpenedBlock {
     /// TODO: make the function can be called again even last call returns error.  
     pub fn push_txns(&mut self, user_txns: Vec<SignedUserTransaction>) -> Result<ExcludedTxns> {
         let mut discard_txns: Vec<SignedUserTransaction> = Vec::new();
-        let mut txns: Vec<_> = user_txns
+        let mut pending: Vec<Transaction> = user_txns
             .into_iter()
             .filter(|txn| {
                 let is_blacklisted = AddressFilter::is_blacklisted(txn, self.block_number());
                 // Discard the txns send by the account in black list after a block number.
                 let refused = is_blacklisted
-                    || starcoin_types::publish_policy::check_payload(self.chain_id, txn.payload())
-                        .is_err();
+                    || starcoin_types::publish_policy::check_payload(
+                        self.chain_id,
+                        txn.sender(),
+                        txn.payload(),
+                    )
+                    .is_err();
                 if refused {
                     discard_txns.push(txn.clone());
                 }
@@ -175,7 +179,8 @@ impl OpenedBlock {
             .map(Transaction::UserTransaction)
             .collect();
 
-        let txn_outputs = {
+        let mut untouched_user_txns: Vec<SignedUserTransaction> = Vec::new();
+        while !pending.is_empty() {
             let gas_left = self.gas_limit.checked_sub(self.gas_used).ok_or_else(|| {
                 format_err!(
                     "block gas_used {} exceed block gas_limit:{}",
@@ -183,62 +188,72 @@ impl OpenedBlock {
                     self.gas_limit
                 )
             })?;
-            execute_block_transactions(
+            let txn_outputs = execute_block_transactions(
                 &self.state,
-                txns.clone(),
+                pending.clone(),
                 gas_left,
                 self.vm_metrics.clone(),
-            )?
-        };
+            )?;
+            let mut gas_overflow_tail: Vec<Transaction> = if txn_outputs.len() >= pending.len() {
+                vec![]
+            } else {
+                pending.drain(txn_outputs.len()..).collect()
+            };
+            debug_assert_eq!(pending.len(), txn_outputs.len());
 
-        let untouched_user_txns: Vec<SignedUserTransaction> = if txn_outputs.len() >= txns.len() {
-            vec![]
-        } else {
-            txns.drain(txn_outputs.len()..)
-                .map(|t| t.try_into().expect("user txn"))
-                .collect()
-        };
-        debug_assert_eq!(txns.len(), txn_outputs.len());
-        let mut untouched_user_txns = untouched_user_txns;
-        let mut txns = txns.into_iter();
-        for output in txn_outputs.into_iter() {
-            let txn = match txns.next() {
-                Some(txn) => txn,
-                None => break,
-            };
-            let txn_hash = txn.id();
-            if matches!(output.status(), TransactionStatus::Keep(_))
-                && self.leaves_out_vote_unstake(txn_hash, output.write_set())
-            {
-                // Later outputs were computed on top of this one, so stop here: they go back
-                // untouched and run again against a state without it.
-                discard_txns.push(txn.try_into().expect("user txn"));
-                let mut rest: Vec<SignedUserTransaction> =
-                    txns.map(|t| t.try_into().expect("user txn")).collect();
-                rest.append(&mut untouched_user_txns);
-                untouched_user_txns = rest;
-                break;
-            }
-            match output.status() {
-                TransactionStatus::Discard(status) => {
-                    debug!("discard txn {}, vm status: {:?}", txn_hash, status);
+            let mut txns = pending.into_iter();
+            let mut next_pending: Option<Vec<Transaction>> = None;
+            for output in txn_outputs.into_iter() {
+                let txn = match txns.next() {
+                    Some(txn) => txn,
+                    None => break,
+                };
+                let txn_hash = txn.id();
+                if matches!(output.status(), TransactionStatus::Keep(_))
+                    && (self.leaves_out_vote_unstake(txn_hash, output.write_set())
+                        || (self.chain_id.is_main()
+                            && self.leaves_out_main_governance(txn_hash, output.write_set())))
+                {
+                    // Later outputs were computed on top of this one: discard this txn and
+                    // re-run the remaining txns against the current state without it.
                     discard_txns.push(txn.try_into().expect("user txn"));
+                    let mut rest: Vec<Transaction> = txns.collect();
+                    rest.append(&mut gas_overflow_tail);
+                    next_pending = Some(rest);
+                    break;
                 }
-                TransactionStatus::Keep(status) => {
-                    if status != &KeptVMStatus::Executed {
-                        debug!("txn {:?} execute error: {:?}", txn_hash, status);
+                match output.status() {
+                    TransactionStatus::Discard(status) => {
+                        debug!("discard txn {}, vm status: {:?}", txn_hash, status);
+                        discard_txns.push(txn.try_into().expect("user txn"));
                     }
-                    let gas_used = output.gas_used();
-                    self.push_txn_and_state(txn_hash, output)?;
-                    self.gas_used += gas_used;
-                    self.included_user_txns
-                        .push(txn.try_into().expect("user txn"));
+                    TransactionStatus::Keep(status) => {
+                        if status != &KeptVMStatus::Executed {
+                            debug!("txn {:?} execute error: {:?}", txn_hash, status);
+                        }
+                        let gas_used = output.gas_used();
+                        self.push_txn_and_state(txn_hash, output)?;
+                        self.gas_used += gas_used;
+                        self.included_user_txns
+                            .push(txn.try_into().expect("user txn"));
+                    }
+                    TransactionStatus::Retry => {
+                        debug!("impossible retry txn {}", txn_hash);
+                        discard_txns.push(txn.try_into().expect("user txn"));
+                    }
+                };
+            }
+
+            match next_pending {
+                Some(rest) => pending = rest,
+                None => {
+                    untouched_user_txns = gas_overflow_tail
+                        .into_iter()
+                        .map(|t| t.try_into().expect("user txn"))
+                        .collect();
+                    break;
                 }
-                TransactionStatus::Retry => {
-                    debug!("impossible retry txn {}", txn_hash);
-                    discard_txns.push(txn.try_into().expect("user txn"));
-                }
-            };
+            }
         }
 
         self.execute_extra_txn()
@@ -248,6 +263,26 @@ impl OpenedBlock {
             discarded_txns: discard_txns,
             untouched_txns: untouched_user_txns,
         })
+    }
+
+    fn leaves_out_main_governance(&self, txn_hash: HashValue, write_set: &WriteSet) -> bool {
+        match dao_vote_guard::touches_main_governance(&self.state, write_set) {
+            Ok(false) => false,
+            Ok(true) => {
+                warn!(
+                    "[open-block] leave out txn {} on Main: it queues or executes a 0x1 governance change",
+                    txn_hash
+                );
+                true
+            }
+            Err(e) => {
+                error!(
+                    "[open-block] Main governance check failed on txn {}: {:?}",
+                    txn_hash, e
+                );
+                true
+            }
+        }
     }
 
     /// Whether block production leaves this txn out because it changes an open DAO proposal's

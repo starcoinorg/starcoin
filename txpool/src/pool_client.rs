@@ -161,6 +161,7 @@ impl crate::pool::Client for PoolClient {
             .clone()
             .check_signature()
             .map_err(|e| TransactionError::InvalidSignature(e.to_string()))?;
+        check_dao_unstake(self.nonce_client.statedb.as_ref(), &txn)?;
         match starcoin_executor::validate_transaction(
             self.nonce_client.statedb.as_ref(),
             txn,
@@ -199,11 +200,30 @@ fn check_publish_policy(
         starcoin_logger::prelude::error!("[txpool] read chain id: {:?}", e);
         TransactionError::CallErr(CallError::StateCorrupt)
     })?;
-    check_payload(chain_id, txn.payload()).map_err(|refused| {
+    check_payload(chain_id, txn.sender(), txn.payload()).map_err(|refused| {
         let status = match refused {
             RefusedPayload::Script => StatusCode::UNKNOWN_SCRIPT,
             RefusedPayload::Package(_) => StatusCode::INVALID_MODULE_PUBLISHER,
+            RefusedPayload::DaoAction => StatusCode::FEATURE_UNDER_GATING,
         };
         TransactionError::CallErr(CallError::ExecutionError(VMStatus::Error(status)))
     })
+}
+
+/// Refuses premature or type-mismatched `DaoVoteScripts::unstake_vote` calls at admission.
+fn check_dao_unstake(
+    state: &ChainStateDB,
+    txn: &SignedUserTransaction,
+) -> Result<(), TransactionError> {
+    use starcoin_vm_types::vm_status::{StatusCode, VMStatus};
+    match starcoin_open_block::dao_vote_guard::rejects_unstake_call(state, txn) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(TransactionError::CallErr(CallError::ExecutionError(
+            VMStatus::Error(StatusCode::FEATURE_UNDER_GATING),
+        ))),
+        Err(e) => {
+            starcoin_logger::prelude::error!("[txpool] dao unstake check: {:?}", e);
+            Err(TransactionError::CallErr(CallError::StateCorrupt))
+        }
+    }
 }

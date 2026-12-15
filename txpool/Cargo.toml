@@ -17,6 +17,7 @@ starcoin-crypto = { package = "starcoin-crypto", workspace = true }
 starcoin-executor = { workspace = true }
 starcoin-logger = { workspace = true }
 starcoin-metrics = { workspace = true }
+starcoin-open-block = { workspace = true }
 starcoin-service-registry = { workspace = true }
 starcoin-state-api = { workspace = true }
 starcoin-state-tree = { workspace = true }
@@ -36,7 +37,6 @@ proptest-derive = { default-features = false, optional = true, workspace = true 
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 starcoin-genesis = { workspace = true }
-starcoin-open-block = { workspace = true }
 starcoin-transaction-builder = { workspace = true }
 stdlib = { workspace = true }
 tempfile = { workspace = true }

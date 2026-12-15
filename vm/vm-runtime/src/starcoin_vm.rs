@@ -404,6 +404,11 @@ impl StarcoinVM {
         gas_meter.set_metering(false);
         self.check_gas(&txn_data)?;
         Self::check_publish_option(remote_cache, transaction.payload())?;
+        let prologue_status = match self.run_prologue(&mut session, &mut gas_meter, &txn_data) {
+            Ok(()) => Ok(()),
+            Err(err) if err.status_code() == StatusCode::SEQUENCE_NUMBER_TOO_NEW => Err(err),
+            Err(err) => return Err(err),
+        };
         match transaction.payload() {
             TransactionPayload::Package(package) => {
                 for module in package.modules() {
@@ -471,7 +476,7 @@ impl StarcoinVM {
                     .map_err(|e| e.into_vm_status())?;
             }
         }
-        self.run_prologue(&mut session, &mut gas_meter, &txn_data)
+        prologue_status
     }
 
     pub fn verify_transaction<S: StateView>(
