@@ -31,6 +31,8 @@ use starcoin_types::language_storage::{ModuleId, StructTag};
 use starcoin_types::transaction::{DryRunTransaction, RawUserTransaction, TransactionPayload};
 use starcoin_vm_types::access_path::AccessPath;
 use starcoin_vm_types::file_format::CompiledModule;
+use starcoin_vm_types::language_storage::TypeTag;
+use starcoin_vm_types::parser::{type_args_too_deep, type_tag_nesting, MAX_TYPE_TAG_NESTING};
 use starcoin_vm_types::state_view::StateView;
 use starcoin_vm_types::transaction::authenticator::AccountPublicKey;
 use std::str::FromStr;
@@ -101,6 +103,14 @@ where
         let service = self.chain_state.clone();
         let playground = self.playground.clone();
         let f = async move {
+            if type_tag_nesting(&TypeTag::Struct(Box::new(resource_type.0.clone())))
+                > MAX_TYPE_TAG_NESTING
+            {
+                return Err(format_err!(
+                    "type tag nesting exceeds limit {}",
+                    MAX_TYPE_TAG_NESTING
+                ));
+            }
             let state_root = service.clone().state_root().await?;
             let data = service
                 .get(AccessPath::resource_access_path(
@@ -128,12 +138,19 @@ where
             args,
         } = call;
         let f = async move {
+            let type_args: Vec<TypeTag> = type_args.into_iter().map(|v| v.0).collect();
+            if type_args_too_deep(&type_args) {
+                return Err(format_err!(
+                    "type arguments nesting exceeds limit {}",
+                    MAX_TYPE_TAG_NESTING
+                ));
+            }
             let state_root = service.state_root().await?;
             let output = playground.call_contract(
                 state_root,
                 function_id.0.module,
                 function_id.0.function,
-                type_args.into_iter().map(|v| v.0).collect(),
+                type_args,
                 args.into_iter().map(|v| v.0).collect(),
             )?;
             Ok(output.into_iter().map(Into::into).collect())
@@ -152,13 +169,20 @@ where
         } = call;
         let metrics = self.playground.metrics.clone();
         let f = async move {
+            let type_args: Vec<TypeTag> = type_args.into_iter().map(|v| v.0).collect();
+            if type_args_too_deep(&type_args) {
+                return Err(format_err!(
+                    "type arguments nesting exceeds limit {}",
+                    MAX_TYPE_TAG_NESTING
+                ));
+            }
             let state_root = service.state_root().await?;
             let state = ChainStateDB::try_new(storage, Some(state_root))?;
             let output = call_contract(
                 &state,
                 function_id.0.module,
                 function_id.0.function.as_str(),
-                type_args.into_iter().map(|v| v.0).collect(),
+                type_args,
                 args.into_iter().map(|v| v.0).collect(),
                 metrics,
             )?;
@@ -210,6 +234,12 @@ where
         let f = async move {
             let state_root = service.state_root().await?;
             let raw_txn = RawUserTransaction::from_str(raw_txn.as_str())?;
+            if type_args_too_deep(raw_txn.payload().ty_args()) {
+                return Err(format_err!(
+                    "type arguments nesting exceeds limit {}",
+                    MAX_TYPE_TAG_NESTING
+                ));
+            }
             let state_view = ChainStateDB::try_new(storage, Some(state_root))?;
             dry_run(
                 &state_view,
@@ -255,6 +285,14 @@ where
         let service = self.chain_state.clone();
         let storage = self.storage.clone();
         let fut = async move {
+            if type_tag_nesting(&TypeTag::Struct(Box::new(struct_tag.0.clone())))
+                > MAX_TYPE_TAG_NESTING
+            {
+                return Err(format_err!(
+                    "type tag nesting exceeds limit {}",
+                    MAX_TYPE_TAG_NESTING
+                ));
+            }
             let state = ChainStateDB::try_new(storage, Some(service.state_root().await?))?;
             ABIResolver::new(&state).resolve_struct_tag(&struct_tag.0)
         }
@@ -279,45 +317,55 @@ pub fn dry_run<S: StateView>(
     txn: DryRunTransaction,
     metrics: Option<VMMetrics>,
 ) -> anyhow::Result<DryRunOutputView> {
+    if type_args_too_deep(txn.raw_txn.payload().ty_args()) {
+        return Err(format_err!(
+            "type arguments nesting exceeds limit {}",
+            MAX_TYPE_TAG_NESTING
+        ));
+    }
     let (vm_status, output) = starcoin_dev::playground::dry_run(state_view, txn.clone(), metrics)?;
     let vm_status_explain = vm_status_translator::explain_vm_status(state_view, vm_status)?;
     let mut txn_output: TransactionOutputView = output.into();
 
-    let resolver = {
-        let module_cache = ModuleCache::new();
-        // If the txn is package txn, we need to use modules in the package to resolve transaction output.
-        if let TransactionPayload::Package(p) = txn.raw_txn.into_payload() {
-            let modules = p
-                .modules()
-                .iter()
-                .map(|m| CompiledModule::deserialize(m.code()))
-                .collect::<Result<Vec<_>, _>>()?;
-            for m in modules {
-                module_cache.insert(m.self_id(), m);
-            }
-        }
-        ABIResolver::new_with_module_cache(state_view, module_cache)
-    };
-    for action in txn_output.write_set.iter_mut() {
-        let access_path = action.access_path.clone();
-        if let Some(value) = &mut action.value {
-            match value {
-                WriteOpValueView::Code(view) => {
-                    view.abi = Some(resolver.resolve_module_code(view.code.0.as_slice())?);
-                }
-                WriteOpValueView::Resource(view) => {
-                    let struct_tag = access_path.path.as_struct_tag().ok_or_else(|| {
-                        format_err!("invalid resource access path: {}", access_path)
-                    })?;
-                    let struct_abi = resolver.resolve_struct_tag(struct_tag)?;
-                    view.json = Some(decode_move_value(
-                        &TypeInstantiation::Struct(Box::new(struct_abi)),
-                        view.raw.0.as_slice(),
-                    )?)
+    starcoin_vm_runtime::untrusted_bytecode::contain(|| -> anyhow::Result<()> {
+        let resolver = {
+            let module_cache = ModuleCache::new();
+            // If the txn is package txn, we need to use modules in the package to resolve transaction output.
+            if let TransactionPayload::Package(p) = txn.raw_txn.into_payload() {
+                let modules = p
+                    .modules()
+                    .iter()
+                    .map(|m| CompiledModule::deserialize(m.code()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for m in modules {
+                    module_cache.insert(m.self_id(), m);
                 }
             }
+            ABIResolver::new_with_module_cache(state_view, module_cache)
+        };
+        for action in txn_output.write_set.iter_mut() {
+            let access_path = action.access_path.clone();
+            if let Some(value) = &mut action.value {
+                match value {
+                    WriteOpValueView::Code(view) => {
+                        view.abi = Some(resolver.resolve_module_code(view.code.0.as_slice())?);
+                    }
+                    WriteOpValueView::Resource(view) => {
+                        let struct_tag = access_path.path.as_struct_tag().ok_or_else(|| {
+                            format_err!("invalid resource access path: {}", access_path)
+                        })?;
+                        let struct_abi = resolver.resolve_struct_tag(struct_tag)?;
+                        view.json = Some(decode_move_value(
+                            &TypeInstantiation::Struct(Box::new(struct_abi)),
+                            view.raw.0.as_slice(),
+                        )?)
+                    }
+                }
+            }
         }
-    }
+        Ok(())
+    })
+    .map_err(|status| format_err!("dry_run output decoding failed: {:?}", status))??;
     Ok(DryRunOutputView {
         explained_status: vm_status_explain,
         txn_output,

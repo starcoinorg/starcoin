@@ -18,6 +18,15 @@ pub fn execute_transactions<S: StateView>(
     do_execute_block_transactions(chain_state, txns, None, metrics)
 }
 
+pub fn execute_force_upgrade_transaction<S: StateView>(
+    chain_state: &S,
+    txn: Transaction,
+    metrics: Option<VMMetrics>,
+) -> Result<TransactionOutput> {
+    let output = StarcoinVM::execute_force_upgrade_transaction(txn, chain_state, metrics)?;
+    Ok(output)
+}
+
 /// Execute a block transactions with gas_limit,
 /// if gas is used up when executing some txn, only return the outputs of previous succeed txns.
 pub fn execute_block_transactions<S: StateView>(

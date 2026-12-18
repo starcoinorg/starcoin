@@ -110,14 +110,28 @@ impl<'a> ABIResolver<'a> {
     }
 
     pub fn resolve_struct_tag(&self, struct_tag: &StructTag) -> Result<StructInstantiation> {
+        self.resolve_struct_tag_with_depth(struct_tag, 0)
+    }
+
+    fn resolve_struct_tag_with_depth(
+        &self,
+        struct_tag: &StructTag,
+        depth: usize,
+    ) -> Result<StructInstantiation> {
+        ensure!(
+            depth <= starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING,
+            "type tag nesting exceeds limit {}",
+            starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
+        );
         let struct_abi =
             self.resolve_struct(&struct_tag.module_id(), struct_tag.name.as_ident_str())?;
         let ty_args = struct_tag
             .type_params
             .iter()
-            .map(|ty| self.resolve_type_tag(ty))
+            .map(|ty| self.resolve_type_tag_with_depth(ty, depth + 1))
             .collect::<Result<Vec<_>>>()?;
-        let inst = struct_abi.instantiations(&ty_args)?;
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
+        let inst = struct_abi.instantiations_with_budget(&ty_args, &mut budget)?;
         ensure!(
             inst.node_count_up_to(MAX_RESOLVED_TYPE_NODES) <= MAX_RESOLVED_TYPE_NODES,
             "resolved type has more than {} nodes",
@@ -127,6 +141,19 @@ impl<'a> ABIResolver<'a> {
     }
 
     pub fn resolve_type_tag(&self, type_tag: &TypeTag) -> Result<TypeInstantiation> {
+        self.resolve_type_tag_with_depth(type_tag, 0)
+    }
+
+    fn resolve_type_tag_with_depth(
+        &self,
+        type_tag: &TypeTag,
+        depth: usize,
+    ) -> Result<TypeInstantiation> {
+        ensure!(
+            depth <= starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING,
+            "type tag nesting exceeds limit {}",
+            starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
+        );
         Ok(match type_tag {
             TypeTag::Bool => TypeInstantiation::Bool,
             TypeTag::U8 => TypeInstantiation::U8,
@@ -135,11 +162,13 @@ impl<'a> ABIResolver<'a> {
             TypeTag::Address => TypeInstantiation::Address,
 
             TypeTag::Signer => TypeInstantiation::Signer,
-            TypeTag::Vector(sub_type) => {
-                TypeInstantiation::new_vector(self.resolve_type_tag(sub_type)?)
-            }
+            TypeTag::Vector(sub_type) => TypeInstantiation::new_vector(
+                self.resolve_type_tag_with_depth(sub_type, depth + 1)?,
+            ),
             TypeTag::Struct(struct_type) => within_node_budget(
-                TypeInstantiation::new_struct_instantiation(self.resolve_struct_tag(struct_type)?),
+                TypeInstantiation::new_struct_instantiation(
+                    self.resolve_struct_tag_with_depth(struct_type, depth)?,
+                ),
             )?,
 
             TypeTag::U16 => TypeInstantiation::U16,
@@ -178,7 +207,8 @@ impl<'a> ABIResolver<'a> {
                     .iter()
                     .map(|t| self.resolve_type(t))
                     .collect::<Result<Vec<_>>>()?;
-                let inst_struct_abi = struct_abi.instantiations(&type_args)?;
+                let mut budget = MAX_RESOLVED_TYPE_NODES;
+                let inst_struct_abi = struct_abi.instantiations_with_budget(&type_args, &mut budget)?;
                 within_node_budget(TypeInstantiation::new_struct_instantiation(inst_struct_abi))?
             }
             Type::Vector(sub_ty) => TypeInstantiation::new_vector(self.resolve_type(sub_ty)?),
@@ -251,9 +281,14 @@ impl<'a> ABIResolver<'a> {
                 .args()
                 .iter()
                 .map(|arg| {
+                    let mut budget = MAX_RESOLVED_TYPE_NODES;
                     Ok(FunctionParameterABI::new(
                         arg.name().to_string(),
-                        within_node_budget(arg.type_abi().subst(&type_args)?)?,
+                        within_node_budget(arg.type_abi().subst_with_budget(
+                            &type_args,
+                            &mut budget,
+                            0,
+                        )?)?,
                         arg.doc().to_string(),
                     ))
                 })
@@ -261,7 +296,10 @@ impl<'a> ABIResolver<'a> {
             script_function_abi
                 .returns()
                 .iter()
-                .map(|r| r.subst(&type_args))
+                .map(|r| {
+                    let mut budget = MAX_RESOLVED_TYPE_NODES;
+                    within_node_budget(r.subst_with_budget(&type_args, &mut budget, 0)?)
+                })
                 .collect::<Result<Vec<_>>>()?,
         ))
     }

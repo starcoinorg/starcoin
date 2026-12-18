@@ -76,6 +76,13 @@ macro_rules! impl_uint_serde {
                     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                         let v = v.strip_prefix("0x").unwrap_or_else(|| v);
                         let s = hex::decode(v).map_err(E::custom)?;
+                        if s.len() > $len * 8 {
+                            return Err(E::custom(format!(
+                                "hex value too long: {} bytes (max {})",
+                                s.len(),
+                                $len * 8
+                            )));
+                        }
                         Ok($name::from_big_endian(&s))
                     }
 
