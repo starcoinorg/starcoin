@@ -663,7 +663,9 @@ impl From<&CostTable> for GasSchedule {
         // see https://github.com/starcoinorg/starcoin-framework/blob/main/sources/VMConfig.move#instruction_schedule
         let instrs = cost_table.instruction_table.clone();
         for (idx, cost) in instrs.into_iter().enumerate() {
-            entries.push((G_INSTR_STRS[idx].to_string(), cost.total()));
+            if let Some(name) = G_INSTR_STRS.get(idx) {
+                entries.push((name.to_string(), cost.total()));
+            }
         }
         entries.push(("instr.ld_u16".to_string(), 3));
         entries.push(("instr.ld_u32".to_string(), 2));
@@ -676,10 +678,13 @@ impl From<&CostTable> for GasSchedule {
         // see https://github.com/starcoinorg/starcoin-framework/blob/main/sources/VMConfig.move#native_schedule
         let natives = cost_table.native_table.clone();
         for (idx, cost) in natives.into_iter().enumerate() {
-            if G_NATIVE_STRS[idx].is_empty() {
+            let Some(name) = G_NATIVE_STRS.get(idx) else {
+                continue;
+            };
+            if name.is_empty() {
                 continue;
             }
-            entries.push((G_NATIVE_STRS[idx].to_string(), cost.total()));
+            entries.push((name.to_string(), cost.total()));
         }
 
         // native_table don't have these

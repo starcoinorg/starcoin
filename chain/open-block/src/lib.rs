@@ -493,17 +493,15 @@ impl OpenedBlock {
         self.state.set(&strategy_path, vec![100])?;
 
         // execute this special txn without gas limit
-        let mut results = execute_transactions(
+        let output = starcoin_executor::execute_force_upgrade_transaction(
             &self.state,
-            vec![extra_txn.clone()],
+            extra_txn.clone(),
             self.vm_metrics.clone(),
         )
         .map_err(BlockExecutorError::BlockTransactionExecuteErr)?;
 
         // Restore the old value
         self.state.set(&strategy_path, old_val)?;
-
-        let output = results.pop().expect("executed txn should has output");
         match output.status() {
             TransactionStatus::Discard(status) => {
                 bail!(

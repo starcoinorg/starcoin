@@ -49,6 +49,9 @@ fn native_from_bytes(
     let bytes = pop_arg!(args, Vec<u8>);
     //context.charge(gas_params.base + gas_params.per_byte * NumBytes::new(bytes.len() as u64))?;
     cost += gas_params.per_byte * NumBytes::new(bytes.len() as u64);
+    if layout_contains_signer(&layout) {
+        return Ok(NativeResult::err(cost, EFROM_BYTES));
+    }
     let val = match Value::simple_deserialize(&bytes, &layout) {
         Some(val) => val,
         None => {
@@ -56,6 +59,49 @@ fn native_from_bytes(
         }
     };
     Ok(NativeResult::ok(cost, smallvec![val]))
+}
+
+fn layout_contains_signer(layout: &move_core_types::value::MoveTypeLayout) -> bool {
+    use move_core_types::value::{MoveStructLayout, MoveTypeLayout};
+    let mut stack = vec![layout];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            MoveTypeLayout::Signer => return true,
+            MoveTypeLayout::Vector(inner) => stack.push(inner),
+            MoveTypeLayout::Struct(s) => match s {
+                MoveStructLayout::Runtime(fields) => stack.extend(fields.iter()),
+                MoveStructLayout::WithFields(fields) => {
+                    stack.extend(fields.iter().map(|f| &f.layout))
+                }
+                MoveStructLayout::WithTypes { fields, .. } => {
+                    stack.extend(fields.iter().map(|f| &f.layout))
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_core_types::value::{MoveStructLayout, MoveTypeLayout};
+
+    #[test]
+    fn test_layout_contains_signer() {
+        assert!(layout_contains_signer(&MoveTypeLayout::Signer));
+        assert!(layout_contains_signer(&MoveTypeLayout::Vector(Box::new(
+            MoveTypeLayout::Signer
+        ))));
+        assert!(layout_contains_signer(&MoveTypeLayout::Struct(
+            MoveStructLayout::Runtime(vec![MoveTypeLayout::U64, MoveTypeLayout::Signer])
+        )));
+        assert!(!layout_contains_signer(&MoveTypeLayout::U64));
+        assert!(!layout_contains_signer(&MoveTypeLayout::Struct(
+            MoveStructLayout::Runtime(vec![MoveTypeLayout::U64, MoveTypeLayout::Address])
+        )));
+    }
 }
 
 /***************************************************************************************************

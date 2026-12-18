@@ -72,8 +72,28 @@ pub(crate) enum FatType {
     U256,
 }
 
+const MAX_FAT_TYPE_SUBST_NODES: usize = 10_000;
+const MAX_FAT_TYPE_SUBST_DEPTH: usize = 128;
+
 impl FatStructType {
     pub fn subst(&self, ty_args: &[FatType]) -> PartialVMResult<FatStructType> {
+        let mut budget = MAX_FAT_TYPE_SUBST_NODES;
+        self.subst_with_budget(ty_args, &mut budget, 0)
+    }
+
+    fn subst_with_budget(
+        &self,
+        ty_args: &[FatType],
+        budget: &mut usize,
+        depth: usize,
+    ) -> PartialVMResult<FatStructType> {
+        if depth > MAX_FAT_TYPE_SUBST_DEPTH {
+            return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
+        }
+        if *budget == 0 {
+            return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+        }
+        *budget -= 1;
         Ok(Self {
             address: self.address,
             module: self.module.clone(),
@@ -82,12 +102,12 @@ impl FatStructType {
             ty_args: self
                 .ty_args
                 .iter()
-                .map(|ty| ty.subst(ty_args))
+                .map(|ty| ty.subst_with_budget(ty_args, budget, depth + 1))
                 .collect::<PartialVMResult<_>>()?,
             layout: self
                 .layout
                 .iter()
-                .map(|ty| ty.subst(ty_args))
+                .map(|ty| ty.subst_with_budget(ty_args, budget, depth + 1))
                 .collect::<PartialVMResult<_>>()?,
         })
     }
@@ -109,11 +129,29 @@ impl FatStructType {
 
 impl FatType {
     pub fn subst(&self, ty_args: &[FatType]) -> PartialVMResult<FatType> {
+        let mut budget = MAX_FAT_TYPE_SUBST_NODES;
+        self.subst_with_budget(ty_args, &mut budget, 0)
+    }
+
+    fn subst_with_budget(
+        &self,
+        ty_args: &[FatType],
+        budget: &mut usize,
+        depth: usize,
+    ) -> PartialVMResult<FatType> {
         use FatType::*;
+
+        if depth > MAX_FAT_TYPE_SUBST_DEPTH {
+            return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
+        }
+        if *budget == 0 {
+            return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+        }
+        *budget -= 1;
 
         let res = match self {
             TyParam(idx) => match ty_args.get(*idx) {
-                Some(ty) => ty.clone(),
+                Some(ty) => ty.clone_with_budget(budget, depth)?,
                 None => {
                     return Err(
                         PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
@@ -132,11 +170,23 @@ impl FatType {
             U128 => U128,
             Address => Address,
             Signer => Signer,
-            Vector(ty) => Vector(Box::new(ty.subst(ty_args)?)),
-            Reference(ty) => Reference(Box::new(ty.subst(ty_args)?)),
-            MutableReference(ty) => MutableReference(Box::new(ty.subst(ty_args)?)),
+            Vector(ty) => Vector(Box::new(ty.subst_with_budget(ty_args, budget, depth + 1)?)),
+            Reference(ty) => Reference(Box::new(ty.subst_with_budget(
+                ty_args,
+                budget,
+                depth + 1,
+            )?)),
+            MutableReference(ty) => MutableReference(Box::new(ty.subst_with_budget(
+                ty_args,
+                budget,
+                depth + 1,
+            )?)),
 
-            Struct(struct_ty) => Struct(Box::new(struct_ty.subst(ty_args)?)),
+            Struct(struct_ty) => Struct(Box::new(struct_ty.subst_with_budget(
+                ty_args,
+                budget,
+                depth + 1,
+            )?)),
 
             U16 => U16,
             U32 => U32,
@@ -144,6 +194,42 @@ impl FatType {
         };
 
         Ok(res)
+    }
+
+    fn clone_with_budget(&self, budget: &mut usize, depth: usize) -> PartialVMResult<FatType> {
+        if depth > MAX_FAT_TYPE_SUBST_DEPTH {
+            return Err(PartialVMError::new(StatusCode::VM_MAX_VALUE_DEPTH_REACHED));
+        }
+        if *budget == 0 {
+            return Err(PartialVMError::new(StatusCode::TOO_MANY_TYPE_NODES));
+        }
+        *budget -= 1;
+        Ok(match self {
+            FatType::Vector(ty) => FatType::Vector(Box::new(ty.clone_with_budget(budget, depth + 1)?)),
+            FatType::Reference(ty) => {
+                FatType::Reference(Box::new(ty.clone_with_budget(budget, depth + 1)?))
+            }
+            FatType::MutableReference(ty) => {
+                FatType::MutableReference(Box::new(ty.clone_with_budget(budget, depth + 1)?))
+            }
+            FatType::Struct(s) => FatType::Struct(Box::new(FatStructType {
+                address: s.address,
+                module: s.module.clone(),
+                name: s.name.clone(),
+                abilities: s.abilities,
+                ty_args: s
+                    .ty_args
+                    .iter()
+                    .map(|t| t.clone_with_budget(budget, depth + 1))
+                    .collect::<PartialVMResult<_>>()?,
+                layout: s
+                    .layout
+                    .iter()
+                    .map(|t| t.clone_with_budget(budget, depth + 1))
+                    .collect::<PartialVMResult<_>>()?,
+            })),
+            other => other.clone(),
+        })
     }
 
     pub fn type_tag(&self) -> PartialVMResult<TypeTag> {
