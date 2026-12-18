@@ -22,9 +22,9 @@ spec:
         network: main
       annotations:
         starcoin.org/activation-height: "32165300"
-        starcoin.org/image-digest: sha256:c13f6fb433655aa6dcd4f2eb18d53e7632943a5b2fc4caac877e76938195073d
-        starcoin.org/release-commit: 502d153402540c085b8dc96de13eba83e2890e30
-        starcoin.org/release-version: v1.13.31
+        starcoin.org/image-digest: sha256:b6acfcc04116885de385804544f3a19671488d6b483e00628b7cf3be56c3a9cf
+        starcoin.org/release-commit: 7cf188d9e823de7bf83236c573a3fc774deaed64
+        starcoin.org/release-version: v1.13.32
     spec:
       priorityClassName: starcoin-core-critical
       nodeSelector:
@@ -39,7 +39,7 @@ spec:
             topologyKey: kubernetes.io/hostname
       containers:
       - name: starcoin
-        image: ghcr.io/starcoinorg/starcoin@sha256:c13f6fb433655aa6dcd4f2eb18d53e7632943a5b2fc4caac877e76938195073d
+        image: ghcr.io/starcoinorg/starcoin@sha256:b6acfcc04116885de385804544f3a19671488d6b483e00628b7cf3be56c3a9cf
         imagePullPolicy: Always
         # With --rocksdb-max-open-files 2048 a warm seed stays under ~3 GiB
         # (SST index ~0.7 GiB, 18 memtables bounded by the 1 GiB WAL cap,
