@@ -1,7 +1,7 @@
 // Copyright (c) The Starcoin Core Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{execute_block_transactions, execute_transactions};
+use crate::execute_block_transactions;
 use anyhow::bail;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -189,9 +189,7 @@ fn execute_extra_txn<S: ChainStateReader + ChainStateWriter>(
     // Set strategy to 100 upgrade package directly
     chain_state.set(&strategy_path, vec![100])?;
 
-    let output = execute_transactions(&chain_state, vec![txn], vm_metrics)?
-        .pop()
-        .expect("extra txn must have output");
+    let output = crate::execute_force_upgrade_transaction(&chain_state, txn, vm_metrics)?;
 
     // restore strategy to old value
     chain_state.set(&strategy_path, old_val)?;

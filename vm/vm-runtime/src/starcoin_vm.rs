@@ -465,15 +465,16 @@ impl StarcoinVM {
                 .map_err(|e| e.into_vm_status())?;
             }
             TransactionPayload::ScriptFunction(s) => {
-                session
-                    .verify_script_function_args(
+                contain_untrusted(|| {
+                    session.verify_script_function_args(
                         s.module(),
                         s.function(),
                         s.ty_args().to_vec(),
                         s.args().to_vec(),
                         txn_data.sender(),
                     )
-                    .map_err(|e| e.into_vm_status())?;
+                })?
+                .map_err(|e| e.into_vm_status())?;
             }
         }
         prologue_status
@@ -593,6 +594,7 @@ impl StarcoinVM {
         txn_data: &TransactionMetadata,
         package: &Package,
         storage: &S,
+        allow_gas_free_force_upgrade: bool,
     ) -> Result<(VMStatus, TransactionOutput), VMStatus> {
         let data_cache = StateViewCache::new(storage);
         let block_number = if let Ok(block_meta) = data_cache.get_block_metadata() {
@@ -600,7 +602,7 @@ impl StarcoinVM {
         } else {
             0
         };
-        let gas_free_force_upgrade = if data_cache.is_genesis() {
+        let gas_free_force_upgrade = if !allow_gas_free_force_upgrade || data_cache.is_genesis() {
             false
         } else {
             is_gas_free_force_upgrade(
@@ -986,6 +988,7 @@ impl StarcoinVM {
         &self,
         storage: &S,
         txn: SignedUserTransaction,
+        allow_gas_free_force_upgrade: bool,
     ) -> (VMStatus, TransactionOutput) {
         let txn_data = match TransactionMetadata::new(&txn) {
             Ok(txn_data) => txn_data,
@@ -1028,9 +1031,14 @@ impl StarcoinVM {
                             payload,
                             storage,
                         ),
-                    TransactionPayload::Package(p) => {
-                        self.execute_package(session, &mut gas_meter, &txn_data, p, storage)
-                    }
+                    TransactionPayload::Package(p) => self.execute_package(
+                        session,
+                        &mut gas_meter,
+                        &txn_data,
+                        p,
+                        storage,
+                        allow_gas_free_force_upgrade,
+                    ),
                 };
                 match result {
                     Ok(status_and_output) => {
@@ -1088,7 +1096,7 @@ impl StarcoinVM {
             .into();
         let mut gas_meter = StarcoinGasMeter::new(gas_params.clone(), txn_data.max_gas_amount());
         gas_meter.set_metering(false);
-        let result = match txn.raw_txn.payload() {
+        let result = match contain_untrusted(|| match txn.raw_txn.payload() {
             payload @ TransactionPayload::Script(_)
             | payload @ TransactionPayload::ScriptFunction(_) => self
                 .execute_script_or_script_function(
@@ -1099,8 +1107,11 @@ impl StarcoinVM {
                     storage,
                 ),
             TransactionPayload::Package(p) => {
-                self.execute_package(session, &mut gas_meter, &txn_data, p, storage)
+                self.execute_package(session, &mut gas_meter, &txn_data, p, storage, false)
             }
+        }) {
+            Ok(res) => res,
+            Err(err) => Err(err),
         };
         Ok(match result {
             Ok(status_and_output) => status_and_output,
@@ -1165,8 +1176,11 @@ impl StarcoinVM {
 
                         let gas_unit_price = transaction.gas_unit_price();
 
-                        let (status, output) = self
-                            .execute_user_transaction(&data_cache.as_move_resolver(), transaction);
+                        let (status, output) = self.execute_user_transaction(
+                            &data_cache.as_move_resolver(),
+                            transaction,
+                            false,
+                        );
 
                         // only need to check for user transactions.
                         match gas_left.checked_sub(output.gas_used()) {
@@ -1304,7 +1318,7 @@ impl StarcoinVM {
             }
             let gas_params = self.get_gas_parameters()?;
             let mut gas_meter = StarcoinGasMeter::new(
-                G_LATEST_GAS_PARAMS.clone(),
+                gas_params.clone(),
                 gas_params.txn.maximum_number_of_gas_units,
             );
             gas_meter.set_metering(true);
@@ -1317,19 +1331,20 @@ impl StarcoinVM {
             gas_meter
         };
         let mut session = self.move_vm.new_session(&data_cache, SessionId::void());
-        let result = session
-            .execute_function_bypass_visibility(
+        let result = contain_untrusted(|| {
+            session.execute_function_bypass_visibility(
                 module,
                 function_name,
                 type_params,
                 args,
                 &mut gas_meter,
             )
-            .map_err(|e| e.into_vm_status())?
-            .return_values
-            .into_iter()
-            .map(|(a, _)| a)
-            .collect();
+        })?
+        .map_err(|e| e.into_vm_status())?
+        .return_values
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
 
         let (change_set, events, mut extensions) = session
             .finish_with_extensions()
@@ -1448,6 +1463,33 @@ impl StarcoinVM {
     ) -> Result<Vec<(VMStatus, TransactionOutput)>, VMStatus> {
         let mut vm = StarcoinVM::new(metrics);
         vm.execute_block_transactions(state_view, txns, block_gas_limit)
+    }
+
+    /// Execute the canonical force-upgrade extra transaction synthesized by the block executor
+    /// or block builder. Only this entrypoint permits the gas-free force-upgrade bypass.
+    pub fn execute_force_upgrade_transaction(
+        txn: Transaction,
+        state_view: &impl StateView,
+        metrics: Option<VMMetrics>,
+    ) -> Result<TransactionOutput, VMStatus> {
+        let mut vm = StarcoinVM::new(metrics);
+        let data_cache = StateViewCache::new(state_view);
+        vm.load_configs(&data_cache).map_err(|err| {
+            warn!(
+                "Load config error at execute_force_upgrade_transaction: {}",
+                err
+            );
+            VMStatus::Error(StatusCode::VM_STARTUP_FAILURE)
+        })?;
+        let user_txn = match txn {
+            Transaction::UserTransaction(user_txn) => user_txn,
+            Transaction::BlockMetadata(_) => {
+                return Err(VMStatus::Error(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR));
+            }
+        };
+        let (_status, output) =
+            vm.execute_user_transaction(&data_cache.as_move_resolver(), user_txn, true);
+        Ok(output)
     }
 
     pub fn load_module<'r, R: MoveResolverExt>(
@@ -1658,7 +1700,8 @@ impl VMAdapter for StarcoinVM {
         Ok(match txn {
             PreprocessedTransaction::UserTransaction(txn) => {
                 let sender = txn.sender().to_string();
-                let (vm_status, output) = self.execute_user_transaction(data_cache, *txn.clone());
+                let (vm_status, output) =
+                    self.execute_user_transaction(data_cache, *txn.clone(), false);
                 // XXX FIXME YSG
                 // let gas_unit_price = transaction.gas_unit_price(); think about gas_used OutOfGas
                 (vm_status, output, Some(sender))

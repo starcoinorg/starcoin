@@ -424,22 +424,34 @@ impl StructABI {
 
     /// instantiate the struct by passing the type arguments of the Struct/Function Definition.
     pub fn instantiations(&self, ty_args: &[TypeInstantiation]) -> Result<StructInstantiation> {
+        let mut budget = usize::MAX;
+        self.instantiations_with_budget(ty_args, &mut budget)
+    }
+
+    pub fn instantiations_with_budget(
+        &self,
+        ty_args: &[TypeInstantiation],
+        budget: &mut usize,
+    ) -> Result<StructInstantiation> {
+        consume_node_budget(budget)?;
+        let inst_ty_args = self
+            .ty_args
+            .iter()
+            .zip(ty_args)
+            .map(|(t, p)| Ok(t.instantiation(p.clone_with_budget(budget, 0)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let fields = self
+            .fields
+            .iter()
+            .map(|f| f.subst_with_budget(ty_args, budget, 0))
+            .collect::<Result<Vec<_>>>()?;
         Ok(StructInstantiation {
             name: self.name.clone(),
             module_name: self.module_name.clone(),
             doc: self.doc.clone(),
             abilities: self.abilities,
-            ty_args: self
-                .ty_args
-                .iter()
-                .zip(ty_args)
-                .map(|(t, p)| t.instantiation(p.clone()))
-                .collect(),
-            fields: self
-                .fields
-                .iter()
-                .map(|f| f.subst(ty_args))
-                .collect::<Result<_>>()?,
+            ty_args: inst_ty_args,
+            fields,
         })
     }
 }
@@ -532,17 +544,74 @@ impl StructInstantiation {
 
     /// Substitute all the type parameter in this type instantiation with given `ty_args`
     pub fn subst(&self, ty_args: &[TypeInstantiation]) -> Result<StructInstantiation> {
+        let mut budget = usize::MAX;
+        self.subst_with_budget(ty_args, &mut budget, 0)
+    }
+
+    pub fn subst_with_budget(
+        &self,
+        ty_args: &[TypeInstantiation],
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<StructInstantiation> {
+        check_abi_depth(depth)?;
+        consume_node_budget(budget)?;
+        let inst_ty_args = self
+            .ty_args
+            .iter()
+            .map(|a| {
+                Ok(TypeParameterInstantiation {
+                    abi: a.abi.clone(),
+                    ty: a.ty.subst_with_budget(ty_args, budget, depth + 1)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = self
+            .fields
+            .iter()
+            .map(|f| f.subst_with_budget(ty_args, budget, depth + 1))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             name: self.name.clone(),
             module_name: self.module_name.clone(),
             doc: self.doc.clone(),
             abilities: self.abilities,
-            ty_args: self.ty_args.clone(),
-            fields: self
-                .fields
-                .iter()
-                .map(|f| f.subst(ty_args))
-                .collect::<Result<_>>()?,
+            ty_args: inst_ty_args,
+            fields,
+        })
+    }
+
+    fn clone_with_budget(&self, budget: &mut usize, depth: usize) -> Result<StructInstantiation> {
+        check_abi_depth(depth)?;
+        consume_node_budget(budget)?;
+        let inst_ty_args = self
+            .ty_args
+            .iter()
+            .map(|a| {
+                Ok(TypeParameterInstantiation {
+                    abi: a.abi.clone(),
+                    ty: a.ty.clone_with_budget(budget, depth + 1)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = self
+            .fields
+            .iter()
+            .map(|f| {
+                Ok(FieldABI {
+                    name: f.name.clone(),
+                    doc: f.doc.clone(),
+                    type_abi: f.type_abi.clone_with_budget(budget, depth + 1)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            name: self.name.clone(),
+            module_name: self.module_name.clone(),
+            doc: self.doc.clone(),
+            abilities: self.abilities,
+            ty_args: inst_ty_args,
+            fields,
         })
     }
 }
@@ -576,10 +645,20 @@ impl FieldABI {
     }
     /// passing by the type arguments of StructDefinition or FunctionDefinition
     pub fn subst(&self, ty_args: &[TypeInstantiation]) -> Result<FieldABI> {
+        let mut budget = usize::MAX;
+        self.subst_with_budget(ty_args, &mut budget, 0)
+    }
+
+    pub fn subst_with_budget(
+        &self,
+        ty_args: &[TypeInstantiation],
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<FieldABI> {
         Ok(Self {
             name: self.name.clone(),
             doc: self.doc.clone(),
-            type_abi: self.type_abi.subst(ty_args)?,
+            type_abi: self.type_abi.subst_with_budget(ty_args, budget, depth)?,
         })
     }
 }
@@ -669,22 +748,98 @@ impl TypeInstantiation {
         })
     }
     pub fn subst(&self, ty_args: &[TypeInstantiation]) -> Result<TypeInstantiation> {
+        let mut budget = usize::MAX;
+        self.subst_with_budget(ty_args, &mut budget, 0)
+    }
+
+    pub fn subst_with_budget(
+        &self,
+        ty_args: &[TypeInstantiation],
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<TypeInstantiation> {
         use TypeInstantiation as T;
-        Ok(match self {
+        check_abi_depth(depth)?;
+        match self {
             T::TypeParameter(idx) => match ty_args.get(*idx) {
-                Some(ty) => ty.clone(),
+                Some(ty) => ty.clone_with_budget(budget, depth),
                 None => anyhow::bail!(
                     "type abi substitution failed: index out of bounds -- len {} got {}",
                     ty_args.len(),
                     idx
                 ),
             },
-            T::Vector(ty) => T::Vector(Box::new(ty.subst(ty_args)?)),
-            T::Struct(struct_ty) => T::Struct(Box::new(struct_ty.subst(ty_args)?)),
-            T::Reference(mutable, ty) => T::Reference(*mutable, Box::new(ty.subst(ty_args)?)),
-            _ => self.clone(),
-        })
+            T::Vector(ty) => {
+                consume_node_budget(budget)?;
+                Ok(T::Vector(Box::new(ty.subst_with_budget(
+                    ty_args,
+                    budget,
+                    depth + 1,
+                )?)))
+            }
+            T::Struct(struct_ty) => Ok(T::Struct(Box::new(struct_ty.subst_with_budget(
+                ty_args,
+                budget,
+                depth + 1,
+            )?))),
+            T::Reference(mutable, ty) => {
+                consume_node_budget(budget)?;
+                Ok(T::Reference(
+                    *mutable,
+                    Box::new(ty.subst_with_budget(ty_args, budget, depth + 1)?),
+                ))
+            }
+            _ => {
+                consume_node_budget(budget)?;
+                Ok(self.clone())
+            }
+        }
     }
+
+    fn clone_with_budget(&self, budget: &mut usize, depth: usize) -> Result<TypeInstantiation> {
+        use TypeInstantiation as T;
+        check_abi_depth(depth)?;
+        match self {
+            T::Vector(ty) => {
+                consume_node_budget(budget)?;
+                Ok(T::Vector(Box::new(ty.clone_with_budget(budget, depth + 1)?)))
+            }
+            T::Struct(struct_ty) => Ok(T::Struct(Box::new(
+                struct_ty.clone_with_budget(budget, depth + 1)?,
+            ))),
+            T::Reference(mutable, ty) => {
+                consume_node_budget(budget)?;
+                Ok(T::Reference(
+                    *mutable,
+                    Box::new(ty.clone_with_budget(budget, depth + 1)?),
+                ))
+            }
+            _ => {
+                consume_node_budget(budget)?;
+                Ok(self.clone())
+            }
+        }
+    }
+}
+
+const MAX_ABI_SUBST_DEPTH: usize = 128;
+
+fn check_abi_depth(depth: usize) -> Result<()> {
+    anyhow::ensure!(
+        depth <= MAX_ABI_SUBST_DEPTH,
+        "resolved type depth exceeds limit {}",
+        MAX_ABI_SUBST_DEPTH
+    );
+    Ok(())
+}
+
+fn consume_node_budget(budget: &mut usize) -> Result<()> {
+    anyhow::ensure!(
+        *budget > 0,
+        "resolved type has more than the allowed node budget"
+    );
+    *budget -= 1;
+    Ok(())
 }
 
 impl<'d> serde::de::DeserializeSeed<'d> for &TypeInstantiation {

@@ -37,8 +37,14 @@ macro_rules! impl_native {
                 let field: Vec<u64> = field_value.cast()?;
                 field
             };
-            let a = U256(<[u64; 4]>::try_from(a).unwrap());
-            let b = U256(<[u64; 4]>::try_from(b).unwrap());
+            let a = U256(<[u64; 4]>::try_from(a).map_err(|_| {
+                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                    .with_message("invalid U256 limbs length".to_owned())
+            })?);
+            let b = U256(<[u64; 4]>::try_from(b).map_err(|_| {
+                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                    .with_message("invalid U256 limbs length".to_owned())
+            })?);
 
             let res = match a.$op(b) {
                 None => return Err(PartialVMError::new(StatusCode::ARITHMETIC_ERROR)),
@@ -156,7 +162,9 @@ pub fn native_u256_from_bytes(
         byte_ref.read_ref()?.cast()?
     };
 
-    debug_assert!(bytes.len() <= 32);
+    if bytes.len() > 32 {
+        return Err(PartialVMError::new(StatusCode::ARITHMETIC_ERROR));
+    }
     let ret = if big_endian {
         U256::from_big_endian(&bytes)
     } else {
