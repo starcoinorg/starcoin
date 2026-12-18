@@ -29,6 +29,7 @@ network-api = { workspace = true }
 network-p2p-types = { workspace = true }
 network-p2p-core = { workspace = true }
 network-types = { workspace = true }
+once_cell = { workspace = true }
 parking_lot = { workspace = true }
 serde = { features = ["derive"], workspace = true }
 serde_json = { features = ["arbitrary_precision"], workspace = true }
@@ -65,6 +66,7 @@ starcoin-txpool-api = { workspace = true }
 starcoin-types = { workspace = true }
 starcoin-vm-types = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 vm-status-translator = { workspace = true }
 starcoin-vm-runtime = { workspace = true }
 

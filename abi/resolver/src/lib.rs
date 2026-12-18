@@ -18,6 +18,7 @@ use starcoin_vm_types::identifier::{IdentStr, Identifier};
 use starcoin_vm_types::language_storage::{ModuleId, StructTag, TypeTag};
 use starcoin_vm_types::normalized::{Function, Module, Struct, Type};
 use starcoin_vm_types::state_view::StateView;
+use std::collections::HashSet;
 
 #[allow(clippy::upper_case_acronyms)]
 
@@ -26,13 +27,17 @@ use starcoin_vm_types::state_view::StateView;
 /// one `contract.resolve_struct` call could allocate until the node ran out of memory.
 pub const MAX_RESOLVED_TYPE_NODES: usize = 10_000;
 
-fn within_node_budget(t: TypeInstantiation) -> Result<TypeInstantiation> {
+/// Largest aggregate resolved ABI size across an entire module (`resolve_module` / `resolve_module_code`).
+pub const MAX_MODULE_ABI_NODES: usize = 200_000;
+
+fn consume_budget(budget: &mut usize, cost: usize) -> Result<()> {
     ensure!(
-        t.node_count_up_to(MAX_RESOLVED_TYPE_NODES) <= MAX_RESOLVED_TYPE_NODES,
+        *budget >= cost,
         "resolved type has more than {} nodes",
         MAX_RESOLVED_TYPE_NODES
     );
-    Ok(t)
+    *budget -= cost;
+    Ok(())
 }
 
 pub struct ABIResolver<'a> {
@@ -70,18 +75,36 @@ impl<'a> ABIResolver<'a> {
     fn resolve_compiled_module(&self, module: &CompiledModule) -> Result<ModuleABI> {
         let m = Module::new(module);
         let module_id = m.module_id();
-        let structs = m
-            .structs
-            .iter()
-            .map(|(name, s)| self.struct_to_abi(&module_id, name, s))
-            .collect::<Result<Vec<_>>>()?;
-        let functions = m
+        let mut module_budget = MAX_MODULE_ABI_NODES;
+        let mut structs = Vec::with_capacity(m.structs.len());
+        for (name, s) in &m.structs {
+            let mut per_item_budget = std::cmp::min(MAX_RESOLVED_TYPE_NODES, module_budget);
+            let before = per_item_budget;
+            let mut visiting = HashSet::new();
+            visiting.insert((module_id.clone(), name.clone()));
+            let abi =
+                self.struct_to_abi_inner(&module_id, name, s, 0, &mut visiting, &mut per_item_budget)?;
+            module_budget = module_budget.saturating_sub(before - per_item_budget);
+            structs.push(abi);
+        }
+        let mut functions = Vec::new();
+        for (name, func) in m
             .exposed_functions
             .iter()
             // .filter(|(_, func)| func.visibility == Visibility::Script) // only script functions
-            .filter(|(_, func)| func.visibility as u8 == Visibility::DEPRECATED_SCRIPT) // only script functions
-            .map(|(name, func)| self.function_to_abi(&module_id, name.as_ident_str(), func))
-            .collect::<Result<Vec<_>>>()?;
+            .filter(|(_, func)| func.visibility as u8 == Visibility::DEPRECATED_SCRIPT)
+        {
+            let mut per_item_budget = std::cmp::min(MAX_RESOLVED_TYPE_NODES, module_budget);
+            let before = per_item_budget;
+            let abi = self.function_to_abi_inner(
+                &module_id,
+                name.as_ident_str(),
+                func,
+                &mut per_item_budget,
+            )?;
+            module_budget = module_budget.saturating_sub(before - per_item_budget);
+            functions.push(abi);
+        }
         Ok(ModuleABI::new(m.module_id(), structs, functions))
     }
 
@@ -110,50 +133,55 @@ impl<'a> ABIResolver<'a> {
     }
 
     pub fn resolve_struct_tag(&self, struct_tag: &StructTag) -> Result<StructInstantiation> {
-        self.resolve_struct_tag_with_depth(struct_tag, 0)
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
+        self.resolve_struct_tag_with_budget(struct_tag, 0, &mut budget)
     }
 
-    fn resolve_struct_tag_with_depth(
+    fn resolve_struct_tag_with_budget(
         &self,
         struct_tag: &StructTag,
         depth: usize,
+        budget: &mut usize,
     ) -> Result<StructInstantiation> {
         ensure!(
             depth <= starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING,
             "type tag nesting exceeds limit {}",
             starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
         );
-        let struct_abi =
-            self.resolve_struct(&struct_tag.module_id(), struct_tag.name.as_ident_str())?;
+        consume_budget(budget, 1)?;
+        let mut visiting = HashSet::new();
+        let struct_abi = self.resolve_struct_inner(
+            &struct_tag.module_id(),
+            struct_tag.name.as_ident_str(),
+            depth,
+            &mut visiting,
+            budget,
+        )?;
         let ty_args = struct_tag
             .type_params
             .iter()
-            .map(|ty| self.resolve_type_tag_with_depth(ty, depth + 1))
+            .map(|ty| self.resolve_type_tag_with_budget(ty, depth + 1, budget))
             .collect::<Result<Vec<_>>>()?;
-        let mut budget = MAX_RESOLVED_TYPE_NODES;
-        let inst = struct_abi.instantiations_with_budget(&ty_args, &mut budget)?;
-        ensure!(
-            inst.node_count_up_to(MAX_RESOLVED_TYPE_NODES) <= MAX_RESOLVED_TYPE_NODES,
-            "resolved type has more than {} nodes",
-            MAX_RESOLVED_TYPE_NODES
-        );
-        Ok(inst)
+        struct_abi.instantiations_with_budget(&ty_args, budget)
     }
 
     pub fn resolve_type_tag(&self, type_tag: &TypeTag) -> Result<TypeInstantiation> {
-        self.resolve_type_tag_with_depth(type_tag, 0)
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
+        self.resolve_type_tag_with_budget(type_tag, 0, &mut budget)
     }
 
-    fn resolve_type_tag_with_depth(
+    pub fn resolve_type_tag_with_budget(
         &self,
         type_tag: &TypeTag,
         depth: usize,
+        budget: &mut usize,
     ) -> Result<TypeInstantiation> {
         ensure!(
             depth <= starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING,
             "type tag nesting exceeds limit {}",
             starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
         );
+        consume_budget(budget, 1)?;
         Ok(match type_tag {
             TypeTag::Bool => TypeInstantiation::Bool,
             TypeTag::U8 => TypeInstantiation::U8,
@@ -163,13 +191,11 @@ impl<'a> ABIResolver<'a> {
 
             TypeTag::Signer => TypeInstantiation::Signer,
             TypeTag::Vector(sub_type) => TypeInstantiation::new_vector(
-                self.resolve_type_tag_with_depth(sub_type, depth + 1)?,
+                self.resolve_type_tag_with_budget(sub_type, depth + 1, budget)?,
             ),
-            TypeTag::Struct(struct_type) => within_node_budget(
-                TypeInstantiation::new_struct_instantiation(
-                    self.resolve_struct_tag_with_depth(struct_type, depth)?,
-                ),
-            )?,
+            TypeTag::Struct(struct_type) => TypeInstantiation::new_struct_instantiation(
+                self.resolve_struct_tag_with_budget(struct_type, depth, budget)?,
+            ),
 
             TypeTag::U16 => TypeInstantiation::U16,
             TypeTag::U32 => TypeInstantiation::U32,
@@ -178,14 +204,62 @@ impl<'a> ABIResolver<'a> {
     }
 
     pub fn resolve_struct(&self, module_id: &ModuleId, name: &IdentStr) -> Result<StructABI> {
-        let module = self
-            .resolver
-            .get_module(module_id.address(), module_id.name())?;
-        let struct_def = find_struct_def_in_module(module.as_ref(), name)?;
-        let (name, s) = Struct::new(&module, module.struct_def_at(struct_def));
-        self.struct_to_abi(module_id, &name, &s)
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
+        let mut visiting = HashSet::new();
+        self.resolve_struct_inner(module_id, name, 0, &mut visiting, &mut budget)
     }
+
+    fn resolve_struct_inner(
+        &self,
+        module_id: &ModuleId,
+        name: &IdentStr,
+        depth: usize,
+        visiting: &mut HashSet<(ModuleId, Identifier)>,
+        budget: &mut usize,
+    ) -> Result<StructABI> {
+        ensure!(
+            depth <= starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING,
+            "struct type nesting exceeds limit {}",
+            starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
+        );
+        let key = (module_id.clone(), name.to_owned());
+        ensure!(
+            visiting.insert(key.clone()),
+            "cyclic struct definition detected: {}::{}",
+            module_id,
+            name
+        );
+        let result = (|| {
+            let module = self
+                .resolver
+                .get_module(module_id.address(), module_id.name())?;
+            let struct_def = find_struct_def_in_module(module.as_ref(), name)?;
+            let (name, s) = Struct::new(&module, module.struct_def_at(struct_def));
+            self.struct_to_abi_inner(module_id, &name, &s, depth, visiting, budget)
+        })();
+        visiting.remove(&key);
+        result
+    }
+
     pub fn resolve_type(&self, ty: &Type) -> Result<TypeInstantiation> {
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
+        let mut visiting = HashSet::new();
+        self.resolve_type_inner(ty, 0, &mut visiting, &mut budget)
+    }
+
+    fn resolve_type_inner(
+        &self,
+        ty: &Type,
+        depth: usize,
+        visiting: &mut HashSet<(ModuleId, Identifier)>,
+        budget: &mut usize,
+    ) -> Result<TypeInstantiation> {
+        ensure!(
+            depth <= starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING,
+            "resolved type nesting exceeds limit {}",
+            starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
+        );
+        consume_budget(budget, 1)?;
         Ok(match ty {
             Type::Bool => TypeInstantiation::Bool,
             Type::U8 => TypeInstantiation::U8,
@@ -199,26 +273,32 @@ impl<'a> ABIResolver<'a> {
                 name,
                 type_arguments,
             } => {
-                let struct_abi = self.resolve_struct(
+                let struct_abi = self.resolve_struct_inner(
                     &ModuleId::new(*address, module.clone()),
                     name.as_ident_str(),
+                    depth + 1,
+                    visiting,
+                    budget,
                 )?;
                 let type_args = type_arguments
                     .iter()
-                    .map(|t| self.resolve_type(t))
+                    .map(|t| self.resolve_type_inner(t, depth + 1, visiting, budget))
                     .collect::<Result<Vec<_>>>()?;
-                let mut budget = MAX_RESOLVED_TYPE_NODES;
-                let inst_struct_abi = struct_abi.instantiations_with_budget(&type_args, &mut budget)?;
-                within_node_budget(TypeInstantiation::new_struct_instantiation(inst_struct_abi))?
+                let inst_struct_abi = struct_abi.instantiations_with_budget(&type_args, budget)?;
+                TypeInstantiation::new_struct_instantiation(inst_struct_abi)
             }
-            Type::Vector(sub_ty) => TypeInstantiation::new_vector(self.resolve_type(sub_ty)?),
+            Type::Vector(sub_ty) => TypeInstantiation::new_vector(
+                self.resolve_type_inner(sub_ty, depth + 1, visiting, budget)?,
+            ),
             Type::TypeParameter(i) => TypeInstantiation::TypeParameter(*i as usize),
-            Type::Reference(ty) => {
-                TypeInstantiation::Reference(false, Box::new(self.resolve_type(ty)?))
-            }
-            Type::MutableReference(ty) => {
-                TypeInstantiation::Reference(true, Box::new(self.resolve_type(ty)?))
-            }
+            Type::Reference(ty) => TypeInstantiation::Reference(
+                false,
+                Box::new(self.resolve_type_inner(ty, depth + 1, visiting, budget)?),
+            ),
+            Type::MutableReference(ty) => TypeInstantiation::Reference(
+                true,
+                Box::new(self.resolve_type_inner(ty, depth + 1, visiting, budget)?),
+            ),
 
             Type::U16 => TypeInstantiation::U16,
             Type::U32 => TypeInstantiation::U32,
@@ -267,60 +347,52 @@ impl<'a> ABIResolver<'a> {
         function_name: &IdentStr,
         type_args: &[TypeTag],
     ) -> Result<FunctionABI> {
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
         let script_function_abi = self.resolve_function(module_id, function_name)?;
         let type_args = type_args
             .iter()
-            .map(|t| self.resolve_type_tag(t))
+            .map(|t| self.resolve_type_tag_with_budget(t, 0, &mut budget))
+            .collect::<Result<Vec<_>>>()?;
+        let args = script_function_abi
+            .args()
+            .iter()
+            .map(|arg| {
+                Ok(FunctionParameterABI::new(
+                    arg.name().to_string(),
+                    arg.type_abi().subst_with_budget(&type_args, &mut budget, 0)?,
+                    arg.doc().to_string(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let returns = script_function_abi
+            .returns()
+            .iter()
+            .map(|r| r.subst_with_budget(&type_args, &mut budget, 0))
             .collect::<Result<Vec<_>>>()?;
         Ok(FunctionABI::new(
             script_function_abi.name().to_string(),
             script_function_abi.module_name().clone(),
             script_function_abi.doc().to_string(),
             script_function_abi.ty_args().to_vec(),
-            script_function_abi
-                .args()
-                .iter()
-                .map(|arg| {
-                    let mut budget = MAX_RESOLVED_TYPE_NODES;
-                    Ok(FunctionParameterABI::new(
-                        arg.name().to_string(),
-                        within_node_budget(arg.type_abi().subst_with_budget(
-                            &type_args,
-                            &mut budget,
-                            0,
-                        )?)?,
-                        arg.doc().to_string(),
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?,
-            script_function_abi
-                .returns()
-                .iter()
-                .map(|r| {
-                    let mut budget = MAX_RESOLVED_TYPE_NODES;
-                    within_node_budget(r.subst_with_budget(&type_args, &mut budget, 0)?)
-                })
-                .collect::<Result<Vec<_>>>()?,
+            args,
+            returns,
         ))
     }
 
-    fn struct_to_abi(
+    fn struct_to_abi_inner(
         &self,
         module_id: &ModuleId,
         name: &Identifier,
         s: &Struct,
+        depth: usize,
+        visiting: &mut HashSet<(ModuleId, Identifier)>,
+        budget: &mut usize,
     ) -> Result<StructABI> {
-        let fields: Result<Vec<_>> = s
-            .fields
-            .iter()
-            .map(|f| {
-                Ok(FieldABI::new(
-                    f.name.to_string(),
-                    String::new(),
-                    self.resolve_type(&f.type_)?,
-                ))
-            })
-            .collect();
+        let mut fields = Vec::with_capacity(s.fields.len());
+        for f in &s.fields {
+            let ty = self.resolve_type_inner(&f.type_, depth + 1, visiting, budget)?;
+            fields.push(FieldABI::new(f.name.to_string(), String::new(), ty));
+        }
         let type_parameters = s
             .type_parameters
             .iter()
@@ -332,7 +404,7 @@ impl<'a> ABIResolver<'a> {
             module_id.clone(),
             String::new(),
             type_parameters,
-            fields?,
+            fields,
             s.abilities,
         );
         Ok(abi)
@@ -344,33 +416,38 @@ impl<'a> ABIResolver<'a> {
         name: &IdentStr,
         func: &Function,
     ) -> Result<FunctionABI> {
+        let mut budget = MAX_RESOLVED_TYPE_NODES;
+        self.function_to_abi_inner(module_id, name, func, &mut budget)
+    }
+
+    fn function_to_abi_inner(
+        &self,
+        module_id: &ModuleId,
+        name: &IdentStr,
+        func: &Function,
+        budget: &mut usize,
+    ) -> Result<FunctionABI> {
         let type_parameters = func
             .type_parameters
             .iter()
             .enumerate()
             .map(|(i, ab)| TypeParameterABI::new(format!("T{}", i), *ab, false))
             .collect();
-        let parameters = func
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let ty = self.resolve_type(t)?;
-                Ok(FunctionParameterABI::new(
-                    format!("p{}", i),
-                    ty,
-                    String::new(),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let ret_types = func
-            .return_
-            .iter()
-            .map(|t| {
-                let ty = self.resolve_type(t)?;
-                Ok(ty)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut visiting = HashSet::new();
+        let mut parameters = Vec::with_capacity(func.parameters.len());
+        for (i, t) in func.parameters.iter().enumerate() {
+            let ty = self.resolve_type_inner(t, 0, &mut visiting, budget)?;
+            parameters.push(FunctionParameterABI::new(
+                format!("p{}", i),
+                ty,
+                String::new(),
+            ));
+        }
+        let mut ret_types = Vec::with_capacity(func.return_.len());
+        for t in &func.return_ {
+            let ty = self.resolve_type_inner(t, 0, &mut visiting, budget)?;
+            ret_types.push(ty);
+        }
         Ok(FunctionABI::new(
             name.to_string(),
             module_id.clone(),
@@ -559,5 +636,63 @@ mod tests {
         let view = InMemoryStateView::new(modules);
         let r = ABIResolver::new(&view);
         let _abi = r.resolve_module_code(module.code()).unwrap();
+    }
+
+    #[test]
+    fn cyclic_struct_definition_is_rejected_without_stack_overflow() {
+        use starcoin_vm_types::file_format::{
+            AbilitySet, AddressIdentifierIndex, FieldDefinition, IdentifierIndex, ModuleHandle,
+            ModuleHandleIndex, SignatureToken, StructDefinition, StructFieldInformation,
+            StructHandle, StructHandleIndex, TypeSignature,
+        };
+        let cyclic_mod = CompiledModule {
+            version: 6,
+            self_module_handle_idx: ModuleHandleIndex(0),
+            module_handles: vec![ModuleHandle {
+                address: AddressIdentifierIndex(0),
+                name: IdentifierIndex(0),
+            }],
+            struct_handles: vec![StructHandle {
+                module: ModuleHandleIndex(0),
+                name: IdentifierIndex(1),
+                abilities: AbilitySet::EMPTY,
+                type_parameters: vec![],
+            }],
+            function_handles: vec![],
+            field_handles: vec![],
+            friend_decls: vec![],
+            struct_def_instantiations: vec![],
+            function_instantiations: vec![],
+            field_instantiations: vec![],
+            signatures: vec![],
+            identifiers: vec![
+                Identifier::new("Cyclic").unwrap(),
+                Identifier::new("Node").unwrap(),
+                Identifier::new("next").unwrap(),
+            ],
+            address_identifiers: vec![AccountAddress::from_hex_literal("0x42").unwrap()],
+            constant_pool: vec![],
+            metadata: vec![],
+            struct_defs: vec![StructDefinition {
+                struct_handle: StructHandleIndex(0),
+                field_information: StructFieldInformation::Declared(vec![FieldDefinition {
+                    name: IdentifierIndex(2),
+                    signature: TypeSignature(SignatureToken::Struct(StructHandleIndex(0))),
+                }]),
+            }],
+            function_defs: vec![],
+        };
+        let view = InMemoryStateView::new(vec![cyclic_mod]);
+        let r = ABIResolver::new(&view);
+        let err = r
+            .resolve_struct(
+                &ModuleId::new(
+                    AccountAddress::from_hex_literal("0x42").unwrap(),
+                    Identifier::new("Cyclic").unwrap(),
+                ),
+                Identifier::new("Node").unwrap().as_ident_str(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cyclic struct"), "{}", err);
     }
 }

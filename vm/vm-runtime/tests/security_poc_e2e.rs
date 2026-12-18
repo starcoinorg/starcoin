@@ -632,3 +632,78 @@ fn poc_force_upgrade_package_bypass_blocked() {
         Err(other) => panic!("unexpected VMStatus: {:?}", other),
     }
 }
+
+/// E2E PoC 7: Verify `StarcoinVM::dry_run_verifier_config()` accepts all latest stdlib modules
+/// (no false positives on legitimate stdlib) while rejecting structurally abusive modules
+/// (e.g., > 64 fields in a struct).
+#[test]
+fn poc_dry_run_verifier_config_accepts_all_stdlib_and_rejects_oversized_struct() {
+    let config = StarcoinVM::dry_run_verifier_config();
+    let stdlib_modules = stdlib::load_latest_compiled_modules();
+    assert!(
+        !stdlib_modules.is_empty(),
+        "stdlib should contain compiled modules"
+    );
+    for module in &stdlib_modules {
+        move_bytecode_verifier::verify_module_with_config(&config, module).unwrap_or_else(|e| {
+            panic!(
+                "stdlib module {:?} failed dry_run_verifier_config: {:?}",
+                module.self_id(),
+                e
+            )
+        });
+    }
+
+    // Construct a module with 65 fields (exceeds max_fields_in_struct = 64).
+    let mut identifiers = vec![
+        Identifier::new("Oversized").unwrap(),
+        Identifier::new("BigStruct").unwrap(),
+    ];
+    let mut fields = Vec::with_capacity(65);
+    for i in 0..65u16 {
+        identifiers.push(Identifier::new(format!("f{}", i)).unwrap());
+        fields.push(FieldDefinition {
+            name: IdentifierIndex(2 + i),
+            signature: starcoin_vm_types::file_format::TypeSignature(SignatureToken::U8),
+        });
+    }
+    let oversized_mod = CompiledModule {
+        version: VERSION_6,
+        self_module_handle_idx: ModuleHandleIndex(0),
+        module_handles: vec![ModuleHandle {
+            address: starcoin_vm_types::file_format::AddressIdentifierIndex(0),
+            name: IdentifierIndex(0),
+        }],
+        struct_handles: vec![StructHandle {
+            module: ModuleHandleIndex(0),
+            name: IdentifierIndex(1),
+            abilities: AbilitySet::EMPTY,
+            type_parameters: vec![],
+        }],
+        function_handles: vec![],
+        field_handles: vec![],
+        friend_decls: vec![],
+        struct_def_instantiations: vec![],
+        function_instantiations: vec![],
+        field_instantiations: vec![],
+        signatures: vec![],
+        identifiers,
+        address_identifiers: vec![AccountAddress::from_hex_literal("0x42").unwrap()],
+        constant_pool: vec![],
+        metadata: vec![],
+        struct_defs: vec![StructDefinition {
+            struct_handle: StructHandleIndex(0),
+            field_information: StructFieldInformation::Declared(fields),
+        }],
+        function_defs: vec![],
+    };
+
+    let err = move_bytecode_verifier::verify_module_with_config(&config, &oversized_mod)
+        .expect_err("65-field struct MUST be rejected by dry_run_verifier_config");
+    assert_eq!(
+        err.major_status(),
+        StatusCode::MAX_FIELD_DEFINITIONS_REACHED,
+        "expected MAX_FIELD_DEFINITIONS_REACHED, got {:?}",
+        err
+    );
+}

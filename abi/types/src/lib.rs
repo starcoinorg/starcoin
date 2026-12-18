@@ -203,22 +203,31 @@ impl FunctionABI {
     }
 
     pub fn instantiation(&self, ty_args: &[TypeInstantiation]) -> Result<FunctionInstantiation> {
-        let ty_params: Vec<_> = self
+        let mut budget = usize::MAX;
+        self.instantiation_with_budget(ty_args, &mut budget)
+    }
+
+    pub fn instantiation_with_budget(
+        &self,
+        ty_args: &[TypeInstantiation],
+        budget: &mut usize,
+    ) -> Result<FunctionInstantiation> {
+        let ty_params = self
             .ty_args
             .iter()
             .zip(ty_args)
-            .map(|(ty_arg, t)| ty_arg.instantiation(t.clone()))
-            .collect();
+            .map(|(ty_arg, t)| Ok(ty_arg.instantiation(t.clone_with_budget(budget, 0)?)))
+            .collect::<Result<Vec<_>>>()?;
 
         let args = self
             .args
             .iter()
-            .map(|arg| arg.subst(ty_args))
+            .map(|arg| arg.subst_with_budget(ty_args, budget, 0))
             .collect::<Result<Vec<_>>>()?;
         let rets = self
             .returns
             .iter()
-            .map(|ret| ret.subst(ty_args))
+            .map(|ret| ret.subst_with_budget(ty_args, budget, 0))
             .collect::<Result<Vec<_>>>()?;
 
         Ok(FunctionInstantiation {
@@ -306,8 +315,18 @@ impl FunctionParameterABI {
         &self.doc
     }
     pub fn subst(&self, ty_args: &[TypeInstantiation]) -> Result<FunctionParameterABI> {
+        let mut budget = usize::MAX;
+        self.subst_with_budget(ty_args, &mut budget, 0)
+    }
+
+    pub fn subst_with_budget(
+        &self,
+        ty_args: &[TypeInstantiation],
+        budget: &mut usize,
+        depth: usize,
+    ) -> Result<FunctionParameterABI> {
         let mut this = self.clone();
-        this.type_tag = this.type_tag.subst(ty_args)?;
+        this.type_tag = this.type_tag.subst_with_budget(ty_args, budget, depth)?;
         Ok(this)
     }
 }

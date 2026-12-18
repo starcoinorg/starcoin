@@ -107,45 +107,66 @@ pub fn dry_run_explain<S: StateView>(
     txn: DryRunTransaction,
     metrics: Option<VMMetrics>,
 ) -> anyhow::Result<DryRunOutputView> {
+    if starcoin_vm_types::parser::type_args_too_deep(txn.raw_txn.payload().ty_args()) {
+        return Err(format_err!(
+            "type arguments nesting exceeds limit {}",
+            starcoin_vm_types::parser::MAX_TYPE_TAG_NESTING
+        ));
+    }
     let (vm_status, output) = dry_run(state_view, txn.clone(), metrics)?;
+    let executed_ok = matches!(vm_status, VMStatus::Executed);
     let vm_status_explain = vm_status_translator::explain_vm_status(state_view, vm_status)?;
     let mut txn_output: TransactionOutputView = output.into();
 
-    let resolver = {
-        let module_cache = ModuleCache::new();
-        // If the txn is package txn, we need to use modules in the package to resolve transaction output.
-        if let TransactionPayload::Package(p) = txn.raw_txn.into_payload() {
-            let modules = p
-                .modules()
-                .iter()
-                .map(|m| CompiledModule::deserialize(m.code()))
-                .collect::<Result<Vec<_>, _>>()?;
-            for m in modules {
-                module_cache.insert(m.self_id(), m);
-            }
-        }
-        ABIResolver::new_with_module_cache(state_view, module_cache)
-    };
-    for action in txn_output.write_set.iter_mut() {
-        let access_path = action.access_path.clone();
-        if let Some(value) = &mut action.value {
-            match value {
-                WriteOpValueView::Code(view) => {
-                    view.abi = Some(resolver.resolve_module_code(view.code.0.as_slice())?);
-                }
-                WriteOpValueView::Resource(view) => {
-                    let struct_tag = access_path.path.as_struct_tag().ok_or_else(|| {
-                        format_err!("invalid resource access path: {}", access_path)
-                    })?;
-                    let struct_abi = resolver.resolve_struct_tag(struct_tag)?;
-                    view.json = Some(decode_move_value(
-                        &TypeInstantiation::Struct(Box::new(struct_abi)),
-                        view.raw.0.as_slice(),
-                    )?)
+    starcoin_vm_runtime::untrusted_bytecode::contain(|| -> anyhow::Result<()> {
+        let resolver = {
+            let module_cache = ModuleCache::new();
+            // Only cache newly published package modules if execution succeeded,
+            // every module belongs to package_address, and it passes dry-run verification.
+            if executed_ok {
+                if let TransactionPayload::Package(p) = txn.raw_txn.into_payload() {
+                    let pkg_addr = p.package_address();
+                    let verifier_config = StarcoinVM::dry_run_verifier_config();
+                    for m in p.modules() {
+                        if let Ok(compiled) = CompiledModule::deserialize(m.code()) {
+                            if compiled.self_id().address() == &pkg_addr
+                                && move_bytecode_verifier::verify_module_with_config(
+                                    &verifier_config,
+                                    &compiled,
+                                )
+                                .is_ok()
+                            {
+                                module_cache.insert(compiled.self_id(), compiled);
+                            }
+                        }
+                    }
                 }
             }
+            ABIResolver::new_with_module_cache(state_view, module_cache)
+        };
+        for action in txn_output.write_set.iter_mut() {
+            let access_path = action.access_path.clone();
+            if let Some(value) = &mut action.value {
+                match value {
+                    WriteOpValueView::Code(view) => {
+                        view.abi = Some(resolver.resolve_module_code(view.code.0.as_slice())?);
+                    }
+                    WriteOpValueView::Resource(view) => {
+                        let struct_tag = access_path.path.as_struct_tag().ok_or_else(|| {
+                            format_err!("invalid resource access path: {}", access_path)
+                        })?;
+                        let struct_abi = resolver.resolve_struct_tag(struct_tag)?;
+                        view.json = Some(decode_move_value(
+                            &TypeInstantiation::Struct(Box::new(struct_abi)),
+                            view.raw.0.as_slice(),
+                        )?)
+                    }
+                }
+            }
         }
-    }
+        Ok(())
+    })
+    .map_err(|status| format_err!("dry_run_explain output decoding failed: {:?}", status))??;
     Ok(DryRunOutputView {
         explained_status: vm_status_explain,
         txn_output,
@@ -181,12 +202,13 @@ pub fn call_contract<S: StateView>(
         );
     }
 
+    let mut budget = starcoin_abi_resolver::MAX_RESOLVED_TYPE_NODES;
     let ty_tags_abi = type_args
         .as_slice()
         .iter()
-        .map(|t| abi_resolver.resolve_type_tag(t))
+        .map(|t| abi_resolver.resolve_type_tag_with_budget(t, 0, &mut budget))
         .collect::<Result<Vec<_>>>()?;
-    let func_instantiation = func_abi.instantiation(&ty_tags_abi)?;
+    let func_instantiation = func_abi.instantiation_with_budget(&ty_tags_abi, &mut budget)?;
 
     // after instantiate the function, we check the arg types.
     {
