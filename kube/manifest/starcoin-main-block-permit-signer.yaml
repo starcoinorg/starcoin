@@ -48,10 +48,10 @@ spec:
         starcoin.org/role: block-permit-signer
       annotations:
         starcoin.org/activation-height: "32165300"
-        starcoin.org/image-digest: sha256:fae23c15b908df0c31cbd976988e2bd8c84ea743f4b9805a23bc7a56839154f2
+        starcoin.org/image-digest: sha256:c13f6fb433655aa6dcd4f2eb18d53e7632943a5b2fc4caac877e76938195073d
         starcoin.org/mining-upstream: single-endpoint
-        starcoin.org/release-commit: d6dbef8149de016a34da01c9b7f6892964842c15
-        starcoin.org/release-version: v1.13.30
+        starcoin.org/release-commit: 502d153402540c085b8dc96de13eba83e2890e30
+        starcoin.org/release-version: v1.13.31
     spec:
       priorityClassName: starcoin-core-critical
       terminationGracePeriodSeconds: 60
@@ -77,7 +77,7 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: starcoin
-          image: ghcr.io/starcoinorg/starcoin@sha256:fae23c15b908df0c31cbd976988e2bd8c84ea743f4b9805a23bc7a56839154f2
+          image: ghcr.io/starcoinorg/starcoin@sha256:c13f6fb433655aa6dcd4f2eb18d53e7632943a5b2fc4caac877e76938195073d
           imagePullPolicy: IfNotPresent
           command:
             - bash
