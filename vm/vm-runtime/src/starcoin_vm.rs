@@ -114,6 +114,53 @@ impl StarcoinVM {
             metrics,
         }
     }
+
+    /// Structural verifier limits enforced on untrusted RPC `dry_run` payloads only (consensus-safe).
+    pub fn dry_run_verifier_config() -> move_bytecode_verifier::VerifierConfig {
+        move_bytecode_verifier::VerifierConfig {
+            max_loop_depth: Some(5),
+            max_generic_instantiation_length: Some(32),
+            max_function_parameters: Some(128),
+            max_basic_blocks: Some(1024),
+            max_value_stack_size: 1024,
+            max_type_nodes: Some(256),
+            max_push_size: Some(10_000),
+            max_dependency_depth: Some(100),
+            max_struct_definitions: Some(200),
+            max_fields_in_struct: Some(64),
+            max_function_definitions: Some(1000),
+            max_back_edges_per_function: Some(128),
+            max_back_edges_per_module: Some(1024),
+            max_basic_blocks_in_script: Some(1024),
+            max_per_fun_meter_units: Some(1000 * 8000),
+            max_per_mod_meter_units: Some(1000 * 8000),
+        }
+    }
+
+    fn verify_dry_run_payload(payload: &TransactionPayload) -> Result<(), VMStatus> {
+        let config = Self::dry_run_verifier_config();
+        match payload {
+            TransactionPayload::Script(script) => {
+                let compiled = starcoin_vm_types::file_format::CompiledScript::deserialize(
+                    script.code(),
+                )
+                .map_err(|e| e.finish(Location::Script).into_vm_status())?;
+                move_bytecode_verifier::verify_script_with_config(&config, &compiled)
+                    .map_err(|e| e.into_vm_status())?;
+            }
+            TransactionPayload::Package(package) => {
+                for module in package.modules() {
+                    let compiled =
+                        CompiledModule::deserialize(module.code())
+                            .map_err(|e| e.finish(Location::Undefined).into_vm_status())?;
+                    move_bytecode_verifier::verify_module_with_config(&config, &compiled)
+                        .map_err(|e| e.into_vm_status())?;
+                }
+            }
+            TransactionPayload::ScriptFunction(_) => {}
+        }
+        Ok(())
+    }
     #[cfg(not(feature = "metrics"))]
     pub fn new() -> Self {
         let gas_params = StarcoinGasParameters::initial();
@@ -1096,6 +1143,15 @@ impl StarcoinVM {
             .into();
         let mut gas_meter = StarcoinGasMeter::new(gas_params.clone(), txn_data.max_gas_amount());
         gas_meter.set_metering(false);
+        if txn_data.transaction_size > gas_params.txn.max_transaction_size_in_bytes {
+            return Ok(discard_error_vm_status(VMStatus::Error(
+                StatusCode::EXCEEDED_MAX_TRANSACTION_SIZE,
+            )));
+        }
+        match contain_untrusted(|| Self::verify_dry_run_payload(txn.raw_txn.payload())) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) | Err(err) => return Ok(discard_error_vm_status(err)),
+        }
         let result = match contain_untrusted(|| match txn.raw_txn.payload() {
             payload @ TransactionPayload::Script(_)
             | payload @ TransactionPayload::ScriptFunction(_) => self

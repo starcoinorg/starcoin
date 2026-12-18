@@ -166,13 +166,16 @@ pub fn decode_script(state: &dyn StateView, s: &Script) -> Result<DecodedScript>
 pub fn decode_package(state: &dyn StateView, pkg: &Package) -> Result<DecodedPackage> {
     let module_cache = ModuleCache::new();
     {
+        let pkg_addr = pkg.package_address();
         let modules = pkg
             .modules()
             .iter()
             .map(|m| CompiledModule::deserialize(m.code()))
             .collect::<Result<Vec<_>, _>>()?;
         for m in modules {
-            module_cache.insert(m.self_id(), m);
+            if m.self_id().address() == &pkg_addr {
+                module_cache.insert(m.self_id(), m);
+            }
         }
     }
     let resolver = ABIResolver::new_with_module_cache(state, module_cache);

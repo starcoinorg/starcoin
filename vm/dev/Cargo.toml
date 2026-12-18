@@ -1,6 +1,7 @@
 [dependencies]
 anyhow = { workspace = true }
 bcs-ext = { workspace = true }
+move-bytecode-verifier = { workspace = true }
 starcoin-abi-decoder = { workspace = true }
 starcoin-abi-resolver = { workspace = true }
 starcoin-abi-types = { workspace = true }
