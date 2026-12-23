@@ -27,6 +27,7 @@ use starcoin_types::{
     block::{BlockHeader, BlockHeaderExtra, BlockTemplate, ExecutedBlock},
     block_permit::{build_block_permit_raw_transaction, validate_block_permit, BlockPermitPolicy},
     genesis_config::ChainId,
+    publish_policy::BlockedSenders,
     system_events::{NewBranch, NewHeadBlock},
     transaction::authenticator::{AccountPrivateKey, AuthenticationKey},
 };
@@ -100,7 +101,8 @@ impl ServiceFactory<Self> for BlockBuilderService {
             vm_metrics,
             block_permit_policy,
             block_permit_private_key,
-        )?;
+        )?
+        .with_blocked_senders(config.tx_pool.blocked_senders().clone());
         Ok(Self { inner })
     }
 }
@@ -243,6 +245,7 @@ pub struct Inner<P> {
     trusted_chain_id: ChainId,
     block_permit_policy: BlockPermitPolicy,
     block_permit_private_key: Option<Arc<Ed25519PrivateKey>>,
+    blocked_senders: BlockedSenders,
 }
 
 impl<P> Inner<P>
@@ -309,7 +312,13 @@ where
             trusted_chain_id: net.chain_id(),
             block_permit_policy,
             block_permit_private_key,
+            blocked_senders: BlockedSenders::empty(),
         })
+    }
+
+    pub(crate) fn with_blocked_senders(mut self, blocked_senders: BlockedSenders) -> Self {
+        self.blocked_senders = blocked_senders;
+        self
     }
 
     pub fn insert_uncle(&mut self, uncle: BlockHeader) {
@@ -432,7 +441,8 @@ where
             difficulty,
             strategy,
             self.vm_metrics.clone(),
-        )?;
+        )?
+        .with_blocked_senders(self.blocked_senders.clone());
         let excluded_txns = opened_block.push_txns(txns)?;
         let block_permit_active = self
             .block_permit_policy

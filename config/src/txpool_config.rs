@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{BaseConfig, ConfigModule, StarcoinOpt};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use starcoin_system::get_free_mem_size;
+use starcoin_types::publish_policy::BlockedSenders;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const DEFAULT_MEM_SIZE: u64 = 128 * 1024 * 1024; // 128M
@@ -37,6 +39,16 @@ pub struct TxPoolConfig {
     #[clap(name = "txpool-min-gas-price", long)]
     /// reject transaction whose gas_price is less than the min_gas_price. default to 1.
     min_gas_price: Option<u64>,
+
+    #[serde(skip)]
+    #[clap(long = "blocked-senders-file", parse(from_os_str))]
+    /// File listing 16-byte 0x-prefixed sender addresses (one per line) whose transactions
+    /// this node refuses at txpool admission and block assembly. CLI-only.
+    pub blocked_senders_file: Option<PathBuf>,
+
+    #[serde(skip)]
+    #[clap(skip)]
+    blocked_senders: BlockedSenders,
 }
 
 impl TxPoolConfig {
@@ -68,6 +80,12 @@ impl TxPoolConfig {
     pub fn min_gas_price(&self) -> u64 {
         self.min_gas_price.unwrap_or(1)
     }
+    pub fn blocked_senders(&self) -> &BlockedSenders {
+        &self.blocked_senders
+    }
+    pub fn set_blocked_senders(&mut self, blocked_senders: BlockedSenders) {
+        self.blocked_senders = blocked_senders;
+    }
 }
 
 impl ConfigModule for TxPoolConfig {
@@ -87,6 +105,21 @@ impl ConfigModule for TxPoolConfig {
         }
         if let Some(m) = txpool_opt.min_gas_price.as_ref() {
             self.min_gas_price = Some(*m);
+        }
+        if let Some(path) = txpool_opt.blocked_senders_file.as_ref() {
+            let contents = std::fs::read_to_string(path).with_context(|| {
+                format!("failed to read blocked senders file {}", path.display())
+            })?;
+            let blocked = BlockedSenders::parse_str(&contents).with_context(|| {
+                format!("failed to parse blocked senders file {}", path.display())
+            })?;
+            starcoin_logger::prelude::info!(
+                "Loaded {} blocked sender address(es) from {}",
+                blocked.len(),
+                path.display()
+            );
+            self.blocked_senders_file = Some(path.clone());
+            self.blocked_senders = blocked;
         }
         Ok(())
     }

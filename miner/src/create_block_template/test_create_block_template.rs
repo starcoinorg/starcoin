@@ -657,3 +657,93 @@ fn test_create_block_template_by_adjust_time() -> Result<()> {
     inner.chain.apply(block)?;
     Ok(())
 }
+
+#[stest::test]
+fn test_block_template_excludes_blocked_senders() -> Result<()> {
+    use parking_lot::Mutex;
+    use starcoin_crypto::HashValue;
+    use starcoin_types::account::peer_to_peer_txn;
+    use starcoin_types::account::Account;
+    use starcoin_types::account_config::association_address;
+    use starcoin_types::publish_policy::BlockedSenders;
+    use starcoin_vm_types::transaction::SignedUserTransaction;
+
+    struct StaticTxProvider {
+        txns: Vec<SignedUserTransaction>,
+        removed: Arc<Mutex<Vec<HashValue>>>,
+    }
+
+    impl crate::create_block_template::TemplateTxProvider for StaticTxProvider {
+        fn get_txns(&self, _max: u64) -> Vec<SignedUserTransaction> {
+            self.txns.clone()
+        }
+
+        fn remove_invalid_txn(&self, txn_hash: HashValue) {
+            self.removed.lock().push(txn_hash);
+        }
+    }
+
+    let node_config = Arc::new(NodeConfig::random_for_test());
+    let (storage, _, genesis) = StarcoinGenesis::init_storage_for_test(node_config.net())?;
+    let assoc = association_address();
+    let assoc_account = Account::new_association();
+    let alice = Account::new();
+    let bob = Account::new();
+    let chain_id = node_config.net().chain_id();
+    let exp = node_config.net().time_service().now_secs() + 1000;
+
+    // Block 1: fund alice so she can send a valid peer txn in block 2.
+    let mut setup_inner = Inner::new(
+        node_config.net(),
+        storage.clone(),
+        genesis.block().id(),
+        EmptyProvider,
+        None,
+        AccountInfo::random(),
+        None,
+        None,
+    )?;
+    let fund_alice = peer_to_peer_txn(&assoc_account, &alice, 0, 10_000_000_000, exp, chain_id);
+    let (tpl, ex) = setup_inner.chain.create_block_template(
+        genesis_address(),
+        None,
+        vec![fund_alice],
+        vec![],
+        None,
+    )?;
+    assert!(ex.discarded_txns.is_empty());
+    let block1 = node_config
+        .net()
+        .genesis_config()
+        .consensus()
+        .create_block(tpl, node_config.net().time_service().as_ref())?;
+    setup_inner.chain.apply(block1.clone())?;
+
+    let blocked_txn = peer_to_peer_txn(&assoc_account, &bob, 1, 10_000, exp, chain_id);
+    let blocked_txn_id = blocked_txn.id();
+    let valid_txn = peer_to_peer_txn(&alice, &bob, 0, 1_000, exp, chain_id);
+    let valid_txn_id = valid_txn.id();
+
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let provider = StaticTxProvider {
+        txns: vec![blocked_txn, valid_txn],
+        removed: removed.clone(),
+    };
+    let inner = Inner::new(
+        node_config.net(),
+        storage,
+        block1.id(),
+        provider,
+        None,
+        AccountInfo::random(),
+        None,
+        None,
+    )?
+    .with_blocked_senders(BlockedSenders::from_addresses([assoc]));
+
+    let resp = inner.create_block_template()?;
+    assert_eq!(resp.template.body.transactions.len(), 1);
+    assert_eq!(resp.template.body.transactions[0].id(), valid_txn_id);
+    assert_eq!(*removed.lock(), vec![blocked_txn_id]);
+    Ok(())
+}

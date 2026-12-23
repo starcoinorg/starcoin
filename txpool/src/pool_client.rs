@@ -8,6 +8,7 @@ use starcoin_storage::Store;
 use starcoin_types::{
     account_address::AccountAddress,
     block::BlockHeader,
+    publish_policy::BlockedSenders,
     transaction,
     transaction::{CallError, SignedUserTransaction, TransactionError},
 };
@@ -117,6 +118,7 @@ pub struct PoolClient {
     best_block_header: BlockHeader,
     nonce_client: CachedSeqNumberClient,
     vm_metrics: Option<VMMetrics>,
+    blocked_senders: BlockedSenders,
 }
 
 impl std::fmt::Debug for PoolClient {
@@ -131,6 +133,7 @@ impl PoolClient {
         storage: Arc<dyn Store>,
         cache: NonceCache,
         vm_metrics: Option<VMMetrics>,
+        blocked_senders: BlockedSenders,
     ) -> Self {
         let root_hash = best_block_header.state_root();
         let statedb = ChainStateDB::new(storage.into_super_arc(), Some(root_hash));
@@ -139,6 +142,7 @@ impl PoolClient {
             best_block_header,
             nonce_client,
             vm_metrics,
+            blocked_senders,
         }
     }
 }
@@ -167,7 +171,10 @@ impl crate::pool::Client for PoolClient {
             txn,
             self.vm_metrics.clone(),
         ) {
-            None => Ok(checked_txn),
+            None => {
+                check_blocked_sender(&self.blocked_senders, &checked_txn)?;
+                Ok(checked_txn)
+            }
             Some(status) => Err(TransactionError::CallErr(CallError::ExecutionError(status))),
         }
     }
@@ -208,6 +215,23 @@ fn check_publish_policy(
         };
         TransactionError::CallErr(CallError::ExecutionError(VMStatus::Error(status)))
     })
+}
+
+/// Refuses validated txns from node-local blocked senders after VM prologue validation.
+///
+/// Runs only when `validate_transaction` succeeds (including `SEQUENCE_NUMBER_TOO_NEW`),
+/// so forged-keypair or otherwise invalid probes receive the same status as non-blocked accounts.
+fn check_blocked_sender(
+    blocked_senders: &BlockedSenders,
+    txn: &transaction::SignatureCheckedTransaction,
+) -> Result<(), TransactionError> {
+    use starcoin_vm_types::vm_status::{StatusCode, VMStatus};
+    if blocked_senders.contains(&txn.sender()) {
+        return Err(TransactionError::CallErr(CallError::ExecutionError(
+            VMStatus::Error(StatusCode::SENDING_ACCOUNT_FROZEN),
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses premature or type-mismatched `DaoVoteScripts::unstake_vote` calls at admission.
