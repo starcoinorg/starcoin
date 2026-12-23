@@ -360,6 +360,7 @@ impl Inner {
             self.storage.clone(),
             self.sequence_number_cache.clone(),
             self.vm_metrics.clone(),
+            self.node_config.tx_pool.blocked_senders().clone(),
         )
     }
 }

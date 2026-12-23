@@ -18,6 +18,85 @@ use crate::account_address::AccountAddress;
 use crate::account_config::stc_type_tag;
 use crate::genesis_config::ChainId;
 use crate::transaction::{ScriptFunction, TransactionPayload};
+use std::collections::HashSet;
+use std::convert::TryFrom;
+use std::fmt;
+use std::sync::Arc;
+use thiserror::Error;
+
+const BLOCKED_SENDER_HEX_LEN: usize = 32;
+
+/// Error returned when parsing a blocked-senders file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BlockedSendersParseError {
+    #[error("invalid 16-byte 0x-prefixed hex address on line {line}")]
+    InvalidAddress { line: usize },
+    #[error("blocked senders list contains no addresses")]
+    Empty,
+}
+
+/// Node-local set of sender addresses refused at txpool admission and block assembly.
+///
+/// Not a consensus rule: blocks already on chain or imported from peers are not filtered.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BlockedSenders(Arc<HashSet<AccountAddress>>);
+
+impl fmt::Debug for BlockedSenders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockedSenders")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+impl BlockedSenders {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn from_addresses<I: IntoIterator<Item = AccountAddress>>(addrs: I) -> Self {
+        Self(Arc::new(addrs.into_iter().collect()))
+    }
+
+    pub fn contains(&self, sender: &AccountAddress) -> bool {
+        self.0.contains(sender)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn parse_str(contents: &str) -> Result<Self, BlockedSendersParseError> {
+        let mut addrs = HashSet::new();
+        for (idx, raw_line) in contents.lines().enumerate() {
+            let line = idx.saturating_add(1);
+            let entry = raw_line.split('#').next().unwrap_or("").trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let hex_str = entry
+                .strip_prefix("0x")
+                .or_else(|| entry.strip_prefix("0X"))
+                .ok_or(BlockedSendersParseError::InvalidAddress { line })?;
+            if hex_str.len() != BLOCKED_SENDER_HEX_LEN {
+                return Err(BlockedSendersParseError::InvalidAddress { line });
+            }
+            let bytes = hex::decode(hex_str)
+                .map_err(|_| BlockedSendersParseError::InvalidAddress { line })?;
+            let addr = AccountAddress::try_from(bytes.as_slice())
+                .map_err(|_| BlockedSendersParseError::InvalidAddress { line })?;
+            addrs.insert(addr);
+        }
+        if addrs.is_empty() {
+            return Err(BlockedSendersParseError::Empty);
+        }
+        Ok(Self(Arc::new(addrs)))
+    }
+}
 
 /// Project accounts that still publish and upgrade their own packages on Main.
 pub const MAIN_PACKAGE_PUBLISHERS: [AccountAddress; 2] = [
@@ -295,5 +374,60 @@ mod tests {
             MAIN_PACKAGE_PUBLISHERS[1],
             AccountAddress::from_str("0x8c109349c6bd91411d6bc962e080c4a3").unwrap()
         );
+    }
+
+    #[test]
+    fn blocked_senders_parses_valid_entries_and_redacts_debug() {
+        let addr_a_hex = "0102030405060708090a0b0c0d0e0f10";
+        let addr_b_hex = "ABCDEF0123456789abcdef0123456789";
+        let input = format!(
+            "\n# full-line comment\n  0x{}  # inline comment\n0X{}\n0x{}\n   \n",
+            addr_a_hex, addr_b_hex, addr_a_hex
+        );
+        let blocked = BlockedSenders::parse_str(&input).unwrap();
+        let addr_a = AccountAddress::from_str(&format!("0x{}", addr_a_hex)).unwrap();
+        let addr_b = AccountAddress::from_str(&format!("0x{}", addr_b_hex)).unwrap();
+        let other = AccountAddress::from_str("0x00000000000000000000000000000002").unwrap();
+
+        assert_eq!(blocked.len(), 2);
+        assert!(!blocked.is_empty());
+        assert!(blocked.contains(&addr_a));
+        assert!(blocked.contains(&addr_b));
+        assert!(!blocked.contains(&other));
+
+        let debug = format!("{:?}", blocked);
+        assert!(debug.contains("count: 2"));
+        assert!(!debug.contains(addr_a_hex));
+        assert!(!debug.contains(&addr_b_hex.to_lowercase()));
+    }
+
+    #[test]
+    fn blocked_senders_rejects_empty_and_malformed_inputs() {
+        for empty in ["", "   \n\t\n", "# only comment\n   # indented\n"] {
+            assert_eq!(
+                BlockedSenders::parse_str(empty),
+                Err(BlockedSendersParseError::Empty)
+            );
+        }
+
+        let cases = [
+            ("0102030405060708090a0b0c0d0e0f10", 1),
+            ("0x1", 1),
+            ("0x0102030405060708090a0b0c0d0e0f1", 1),
+            ("0x0102030405060708090a0b0c0d0e0f101", 1),
+            ("0x0102030405060708090a0b0c0d0e0f1g", 1),
+            (
+                "# ok\n0x0102030405060708090a0b0c0d0e0f10 0x0102030405060708090a0b0c0d0e0f11",
+                2,
+            ),
+        ];
+        for (input, line) in cases {
+            assert_eq!(
+                BlockedSenders::parse_str(input),
+                Err(BlockedSendersParseError::InvalidAddress { line }),
+                "input: {:?}",
+                input
+            );
+        }
     }
 }

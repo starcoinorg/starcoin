@@ -345,3 +345,99 @@ fn generate_txn(config: Arc<NodeConfig>, seq: u64) -> SignedUserTransaction {
     );
     txn
 }
+
+#[stest::test]
+async fn test_blocked_senders_checked_after_signature_and_allows_inbound() -> Result<()> {
+    use starcoin_types::publish_policy::BlockedSenders;
+    use starcoin_types::transaction::{CallError, RawUserTransaction, TransactionError};
+    use starcoin_vm_types::vm_status::{StatusCode, VMStatus};
+
+    let (_pool, storage, base_config, _, _) = test_helper::start_txpool().await;
+    let main = storage.get_startup_info()?.unwrap().main;
+    let chain_header = storage.get_block_header_by_hash(main)?.unwrap();
+    let assoc = account_config::association_address();
+    let mut blocked_config = (*base_config).clone();
+    blocked_config
+        .tx_pool
+        .set_blocked_senders(BlockedSenders::from_addresses([assoc]));
+    let blocked_pool =
+        crate::TxPoolService::new(Arc::new(blocked_config), storage, chain_header, None);
+
+    let (_other_priv, other_pub) = KeyGen::from_os_rng().generate_keypair();
+    let other_addr = account_address::from_public_key(&other_pub);
+
+    // 1. Validly signed txn from blocked sender is rejected with SENDING_ACCOUNT_FROZEN.
+    let valid_from_blocked = starcoin_transaction_builder::build_transfer_from_association(
+        other_addr,
+        0,
+        10_000,
+        100,
+        base_config.net(),
+    )
+    .as_signed_user_txn()?
+    .clone();
+    let res = blocked_pool
+        .add_txns(vec![valid_from_blocked])
+        .pop()
+        .unwrap();
+    assert_eq!(
+        res,
+        Err(TransactionError::CallErr(CallError::ExecutionError(
+            VMStatus::Error(StatusCode::SENDING_ACCOUNT_FROZEN)
+        )))
+    );
+
+    // 2. Forged-keypair txn claiming the blocked sender returns INVALID_AUTH_KEY
+    // (does not leak blocked status to unauthenticated callers).
+    let raw = RawUserTransaction::new_with_default_gas_token(
+        assoc,
+        0,
+        TransactionPayload::ScriptFunction(
+            starcoin_transaction_builder::encode_transfer_script_function(other_addr, 10_000),
+        ),
+        starcoin_transaction_builder::DEFAULT_MAX_GAS_AMOUNT,
+        1,
+        100,
+        base_config.net().chain_id(),
+    );
+    let (wrong_priv, wrong_pub) = KeyGen::from_os_rng().generate_keypair();
+    let forged = raw.sign(&wrong_priv, wrong_pub)?.into_inner();
+    let forged_res = blocked_pool.add_txns(vec![forged]).pop().unwrap();
+    assert_eq!(
+        forged_res,
+        Err(TransactionError::CallErr(CallError::ExecutionError(
+            VMStatus::Error(StatusCode::INVALID_AUTH_KEY)
+        )))
+    );
+
+    // 3. Inbound transfer to a blocked sender from another account is still allowed.
+    let (_blocked_priv, blocked_pub) = KeyGen::from_os_rng().generate_keypair();
+    let blocked_target = account_address::from_public_key(&blocked_pub);
+    let mut target_config = (*base_config).clone();
+    target_config
+        .tx_pool
+        .set_blocked_senders(BlockedSenders::from_addresses([blocked_target]));
+    let main = blocked_pool.get_store().get_startup_info()?.unwrap().main;
+    let header = blocked_pool
+        .get_store()
+        .get_block_header_by_hash(main)?
+        .unwrap();
+    let target_pool = crate::TxPoolService::new(
+        Arc::new(target_config),
+        blocked_pool.get_store(),
+        header,
+        None,
+    );
+    let inbound = starcoin_transaction_builder::build_transfer_from_association(
+        blocked_target,
+        0,
+        10_000,
+        100,
+        base_config.net(),
+    )
+    .as_signed_user_txn()?
+    .clone();
+    assert!(target_pool.add_txns(vec![inbound]).pop().unwrap().is_ok());
+
+    Ok(())
+}

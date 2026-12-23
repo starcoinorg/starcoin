@@ -691,3 +691,108 @@ fn test_main_blocks_stc_dao_treasury_queue_and_execution() -> Result<()> {
     assert!(tpl.body.transactions.is_empty());
     Ok(())
 }
+
+#[stest::test(timeout = 120)]
+fn test_opened_block_blocked_senders_is_non_consensus_and_allows_inbound() -> Result<()> {
+    use starcoin_chain::ChainReader;
+    use starcoin_open_block::OpenedBlock;
+    use starcoin_types::publish_policy::BlockedSenders;
+
+    let net = main_chain_network();
+    let mut chain = test_helper::gen_blockchain_for_test(&net)?;
+    let blocked = Account::new();
+    let alice = Account::new();
+    let mut ts = net.time_service().now_millis() + 10_000;
+
+    // Block 1: fund blocked and alice.
+    {
+        chain.time_service().adjust(ts);
+        let assoc_seq = get_sequence_number(association_address(), chain.chain_state());
+        let fund_blocked = net.genesis_config().sign_with_association(
+            RawUserTransaction::new_with_default_gas_token(
+                association_address(),
+                assoc_seq,
+                TransactionPayload::ScriptFunction(encode_create_account_script_function(
+                    net.stdlib_version(),
+                    stc_type_tag(),
+                    blocked.address(),
+                    blocked.auth_key(),
+                    100_000_000_000u128,
+                )),
+                DEFAULT_MAX_GAS_AMOUNT,
+                1,
+                ts / 1000 + 3600,
+                net.chain_id(),
+            ),
+        )?;
+        let fund_alice = net.genesis_config().sign_with_association(
+            RawUserTransaction::new_with_default_gas_token(
+                association_address(),
+                assoc_seq + 1,
+                TransactionPayload::ScriptFunction(encode_create_account_script_function(
+                    net.stdlib_version(),
+                    stc_type_tag(),
+                    alice.address(),
+                    alice.auth_key(),
+                    100_000_000_000u128,
+                )),
+                DEFAULT_MAX_GAS_AMOUNT,
+                1,
+                ts / 1000 + 3600,
+                net.chain_id(),
+            ),
+        )?;
+        let (tpl, ex) = chain.create_block_template(
+            genesis_address(),
+            None,
+            vec![fund_blocked, fund_alice],
+            vec![],
+            None,
+        )?;
+        assert!(ex.discarded_txns.is_empty());
+        let blk = chain
+            .consensus()
+            .create_block(tpl, chain.time_service().as_ref())?;
+        chain.apply(blk)?;
+    }
+
+    // Build a block template with OpenedBlock::with_blocked_senders: outbound from `blocked`
+    // is discarded, while inbound transfer from `alice` to `blocked` is kept and executed.
+    ts += 10_000;
+    chain.time_service().adjust(ts);
+    let outbound = peer_to_peer_txn(&blocked, &alice, 0, 1_000, ts / 1000 + 3600, net.chain_id());
+    let inbound = peer_to_peer_txn(&alice, &blocked, 0, 2_000, ts / 1000 + 3600, net.chain_id());
+    let epoch = chain.epoch();
+    let strategy = epoch.strategy();
+    let difficulty = strategy.calculate_next_difficulty(&chain)?;
+    let mut opened = OpenedBlock::new(
+        chain.get_storage(),
+        chain.current_header(),
+        epoch.block_gas_limit(),
+        genesis_address(),
+        ts,
+        vec![],
+        difficulty,
+        strategy,
+        None,
+    )?
+    .with_blocked_senders(BlockedSenders::from_addresses([*blocked.address()]));
+    let excluded = opened.push_txns(vec![outbound.clone(), inbound.clone()])?;
+    assert_eq!(excluded.discarded_txns.len(), 1);
+    assert_eq!(excluded.discarded_txns[0].id(), outbound.id());
+    assert!(excluded.untouched_txns.is_empty());
+    assert_eq!(opened.included_user_txns().len(), 1);
+    assert_eq!(opened.included_user_txns()[0].id(), inbound.id());
+
+    // Non-consensus check: a block containing `outbound` (built without blocked_senders)
+    // still applies cleanly on the chain.
+    let (tpl, ex) =
+        chain.create_block_template(genesis_address(), None, vec![outbound], vec![], None)?;
+    assert!(ex.discarded_txns.is_empty());
+    assert_eq!(tpl.body.transactions.len(), 1);
+    let blk = chain
+        .consensus()
+        .create_block(tpl, chain.time_service().as_ref())?;
+    chain.apply(blk)?;
+    Ok(())
+}

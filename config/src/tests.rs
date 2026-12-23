@@ -184,3 +184,58 @@ fn test_check_method_in_api_sets() {
     assert!(!ApiSet::UnsafeContext.check_rpc_method("unknown"));
     assert!(!ApiSet::UnsafeContext.check_rpc_method(""));
 }
+
+#[test]
+fn test_blocked_senders_file_loading_and_redaction() -> Result<()> {
+    use starcoin_types::account_address::AccountAddress;
+
+    let temp_path = temp_dir();
+    let list_path = temp_path.path().join("blocked.txt");
+    let addr_hex = "0102030405060708090a0b0c0d0e0f10";
+    std::fs::write(&list_path, format!("# test\n0x{}\n", addr_hex))?;
+
+    let opt = StarcoinOpt::try_parse_from([
+        "starcoin",
+        "-n",
+        "test",
+        "-d",
+        temp_path.path().to_str().unwrap(),
+        "--blocked-senders-file",
+        list_path.to_str().unwrap(),
+    ])?;
+    let config = NodeConfig::load_with_opt(&opt)?;
+    let addr = AccountAddress::from_str(&format!("0x{}", addr_hex))?;
+    assert_eq!(config.tx_pool.blocked_senders().len(), 1);
+    assert!(config.tx_pool.blocked_senders().contains(&addr));
+
+    let serialized_toml = to_toml(&config)?;
+    let serialized_display = config.to_string();
+    for text in [&serialized_toml, &serialized_display] {
+        assert!(!text.contains(addr_hex));
+        assert!(!text.contains("blocked_senders_file"));
+        assert!(!text.contains("blocked.txt"));
+    }
+
+    // Missing file fails startup.
+    let missing_path = temp_path.path().join("does-not-exist.txt");
+    let missing_opt = StarcoinOpt::try_parse_from([
+        "starcoin",
+        "-n",
+        "test",
+        "-d",
+        temp_path.path().to_str().unwrap(),
+        "--blocked-senders-file",
+        missing_path.to_str().unwrap(),
+    ])?;
+    assert!(NodeConfig::load_with_opt(&missing_opt).is_err());
+
+    // Empty file fails startup.
+    std::fs::write(&list_path, "# empty\n\n")?;
+    assert!(NodeConfig::load_with_opt(&opt).is_err());
+
+    // Malformed address fails startup.
+    std::fs::write(&list_path, "0x1\n")?;
+    assert!(NodeConfig::load_with_opt(&opt).is_err());
+
+    Ok(())
+}

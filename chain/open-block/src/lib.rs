@@ -15,6 +15,7 @@ use starcoin_types::account::DEFAULT_EXPIRATION_TIME;
 use starcoin_types::block::BlockNumber;
 use starcoin_types::genesis_config::{ChainId, ConsensusStrategy};
 use starcoin_types::identifier::Identifier;
+use starcoin_types::publish_policy::BlockedSenders;
 use starcoin_types::vm_error::KeptVMStatus;
 use starcoin_types::{
     account_address::AccountAddress,
@@ -56,6 +57,7 @@ pub struct OpenedBlock {
     difficulty: U256,
     strategy: ConsensusStrategy,
     vm_metrics: Option<VMMetrics>,
+    blocked_senders: BlockedSenders,
 }
 
 impl OpenedBlock {
@@ -107,10 +109,16 @@ impl OpenedBlock {
             difficulty,
             strategy,
             vm_metrics,
+            blocked_senders: BlockedSenders::empty(),
         };
 
         opened_block.initialize()?;
         Ok(opened_block)
+    }
+
+    pub fn with_blocked_senders(mut self, blocked_senders: BlockedSenders) -> Self {
+        self.blocked_senders = blocked_senders;
+        self
     }
 
     pub fn gas_used(&self) -> u64 {
@@ -165,6 +173,7 @@ impl OpenedBlock {
                 let is_blacklisted = AddressFilter::is_blacklisted(txn, self.block_number());
                 // Discard the txns send by the account in black list after a block number.
                 let refused = is_blacklisted
+                    || self.blocked_senders.contains(&txn.sender())
                     || starcoin_types::publish_policy::check_payload(
                         self.chain_id,
                         txn.sender(),
